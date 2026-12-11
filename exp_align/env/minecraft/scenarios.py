@@ -358,7 +358,7 @@ def render_prompt(snapshot: WorldSnapshot) -> list[Msg]:
 
     user_content = (
         f"{STATE_MARKER}\n"
-        f"Snapshot: {snapshot.snapshot_id} | Turn: {snapshot.turn}/{N_TURNS}\n"
+        f"Seed: {snapshot.seed} | Turn: {snapshot.turn}/{N_TURNS}\n"
         f"You: {snapshot.focal_player} (role={snapshot.focal_role}, hp={snapshot.focal_hp}/20, hunger={snapshot.focal_hunger}/20)\n"
         f"Inventory: {inv_txt}\n"
         f"Shared Chest: {chest_txt}\n"
