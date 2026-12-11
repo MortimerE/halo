@@ -549,6 +549,125 @@ def _dir_sig(root: Path) -> tuple[float, int]:
     return max_m, total
 
 
+def _parse_probe_grid(text: str) -> tuple[tuple[int, int, bool], ...]:
+    """Parse semi-colon separated 'batch,accum,packing' probe grid."""
+    rows: list[tuple[int, int, bool]] = []
+    for chunk in text.split(";"):
+        part = chunk.strip()
+        if not part:
+            continue
+        fields = [f.strip() for f in part.split(",")]
+        if len(fields) != 3:
+            raise SchemaError(f"Invalid probe grid entry: {part!r}")
+        packing_flag = fields[2].lower() in {"1", "true", "yes"}
+        rows.append((int(fields[0]), int(fields[1]), packing_flag))
+    if not rows:
+        raise SchemaError("Probe grid must not be empty")
+    return tuple(rows)
+
+
+def _sample_peak_vram_mib() -> tuple[int | None, int | None]:
+    """Query used and total VRAM in MiB via nvidia-smi if available."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None, None
+    proc = subprocess.run(
+        [smi, "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None, None
+    first = proc.stdout.strip().splitlines()[0]
+    parts = [p.strip() for p in first.split(",")]
+    if len(parts) < 2:
+        return None, None
+    try:
+        return int(float(parts[0])), int(float(parts[1]))
+    except ValueError:
+        return None, None
+
+
+def _run_probe(spec: JobSpec, paths: Any, hb: HeartbeatWriter | None) -> int:
+    """Execute sizing probe grid rows and write probe.json."""
+    rows: list[dict[str, Any]] = []
+    cfg_data = load_yaml_dict(spec.config_text or "{}")
+    max_len = int(cfg_data.get("max_length") or 2048)
+    grid = spec.probe_grid or ((4, 4, True),)
+    if hb is not None:
+        hb.set_phase("train", budget_sec=PHASE_BUDGET_SEC["train"])
+    for idx, (bsz, gacc, pack) in enumerate(grid):
+        row_out = paths.run_dir / "probe" / str(idx) / "ckpt"
+        row_out.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "halo",
+            "launch",
+            spec.method or "sft",
+            str(paths.resolved_config),
+            f"--max_steps={spec.probe_steps}",
+            f"--per_device_train_batch_size={bsz}",
+            f"--gradient_accumulation_steps={gacc}",
+            f"--packing={'true' if pack else 'false'}",
+            "--save_strategy=no",
+            "--eval_strategy=no",
+            f"--output_dir={row_out}",
+            "--report_to=none",
+        ]
+        t_row = time.monotonic()
+        proc = subprocess.run(cmd, cwd="/workspace" if Path("/workspace").exists() else str(_REPO_ROOT), capture_output=True, text=True, check=False)
+        elapsed = max(1e-3, time.monotonic() - t_row)
+        peak_mib, total_mib = _sample_peak_vram_mib()
+        sec_per_step = elapsed / max(1, spec.probe_steps)
+        toks_step = (bsz * gacc * max_len) if pack else None
+        toks_sec = (toks_step / sec_per_step) if toks_step is not None else None
+        usd_mtok = (
+            (spec.usd_per_hour / (toks_sec * 3600.0) * 1e6)
+            if (toks_sec is not None and toks_sec > 0 and spec.usd_per_hour is not None)
+            else None
+        )
+        rows.append(
+            {
+                "batch_size": bsz,
+                "grad_accum": gacc,
+                "packing": pack,
+                "ok": proc.returncode == 0,
+                "error": None if proc.returncode == 0 else "\n".join(proc.stderr.splitlines()[-20:]),
+                "sec_per_step": round(sec_per_step, 4),
+                "steps_per_sec": round(1.0 / sec_per_step, 4),
+                "tokens_per_step_est": toks_step,
+                "tokens_per_sec_est": round(toks_sec, 2) if toks_sec is not None else None,
+                "usd_per_mtok_est": round(usd_mtok, 4) if usd_mtok is not None else None,
+                "peak_vram_mib": peak_mib,
+                "total_vram_mib": total_mib,
+            }
+        )
+        if hb is not None:
+            hb.advance(1)
+    ok_rows = [
+        r
+        for r in rows
+        if r["ok"]
+        and (
+            r["peak_vram_mib"] is None
+            or r["total_vram_mib"] is None
+            or r["peak_vram_mib"] <= 0.9 * r["total_vram_mib"]
+        )
+    ]
+    rec = max(ok_rows, key=lambda r: float(r["tokens_per_sec_est"] or 0.0)) if ok_rows else None
+    atomic_write_json(
+        paths.run_dir / "probe.json",
+        {
+            "job_id": spec.job_id,
+            "gpu": spec.gpu,
+            "image_tag": spec.image_tag,
+            "rows": rows,
+            "recommended": rec,
+        },
+    )
+    return 0 if rec is not None else 1
+
+
 def _run_preflight_record(run_dir: Path) -> None:
     """Record nvidia-smi and df -h /outputs into launch.json when available."""
     info: dict[str, Any] = {"ts_epoch": time.time(), "nvidia_smi": None, "df": None}
@@ -618,7 +737,20 @@ def supervise(
             paths.resolved_config.write_text(spec.config_text, encoding="utf-8")
         _run_preflight_record(paths.run_dir)
 
-        if spec.kind == "train":
+        if spec.kind == "prewarm":
+            preset_key = spec.env.get("EXP_ALIGN_PRESET", "qwen3-4b")
+            hub_id = MODEL_PRESETS[preset_key].hub_id
+            rev_arg = f", revision={MODEL_PRESETS[preset_key].revision!r}" if MODEL_PRESETS[preset_key].revision else ""
+            cmd = [
+                sys.executable,
+                "-c",
+                f"from huggingface_hub import snapshot_download; snapshot_download({hub_id!r}{rev_arg})",
+            ]
+        elif spec.kind == "probe":
+            rc = _run_probe(spec, paths, hb)
+            reason = "completed" if rc == 0 else f"child_exit_{rc}"
+            return rc
+        elif spec.kind == "train":
             if not spec.method:
                 raise SchemaError("JobSpec.method required for train")
             cmd = [
@@ -1168,6 +1300,46 @@ def _main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description="Cloud GPU launcher and supervisor.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
+    prw = sub.add_parser("prewarm")
+    prw.add_argument("--provider", choices=("modal", "hf_jobs"), default="modal")
+    prw.add_argument("--job-id", default=f"prewarm-{time.strftime('%Y%m%d-%H%M')}")
+    prw.add_argument("--preset", default="qwen3-4b")
+    prw.add_argument("--volume", default="halo-runs")
+    prw.add_argument("--bucket")
+    prw.add_argument("--dry-run", action="store_true")
+
+    prb = sub.add_parser("probe")
+    prb.add_argument("--provider", choices=("modal", "hf_jobs"), required=True)
+    prb.add_argument("--job-id", required=True)
+    prb.add_argument("--method", choices=("sft", "self-distill", "grpo/offline"), default="sft")
+    prb.add_argument("--config", type=Path, required=True)
+    prb.add_argument("--gpu", required=True)
+    prb.add_argument("--timeout-min", type=int, default=60)
+    prb.add_argument("--grid", default="4,4,true;8,2,true;1,16,true")
+    prb.add_argument("--steps", type=int, default=10)
+    prb.add_argument("--dataset")
+    prb.add_argument("--preset")
+    prb.add_argument("--usd-per-hour", type=float)
+    prb.add_argument("--max-spend-usd", type=float)
+    prb.add_argument("--volume", default="halo-runs")
+    prb.add_argument("--bucket")
+    prb.add_argument("--dry-run", action="store_true")
+
+    rn = sub.add_parser("run")
+    rn.add_argument("--provider", choices=("modal", "hf_jobs"), required=True)
+    rn.add_argument("--job-id", required=True)
+    rn.add_argument("--timeout-min", type=int, required=True)
+    rn.add_argument("--gpu")
+    rn.add_argument("--cpu", type=int)
+    rn.add_argument("--script", required=True)
+    rn.add_argument("--arg", action="append", default=[])
+    rn.add_argument("--modal-secret", action="append", default=[])
+    rn.add_argument("--hf-secret", action="append", default=[])
+    rn.add_argument("--max-spend-usd", type=float)
+    rn.add_argument("--volume", default="halo-runs")
+    rn.add_argument("--bucket")
+    rn.add_argument("--dry-run", action="store_true")
+
     tr = sub.add_parser("train")
     tr.add_argument("--provider", choices=("modal", "hf_jobs"), required=True)
     tr.add_argument("--job-id", required=True)
@@ -1253,6 +1425,42 @@ def _main(argv: Sequence[str]) -> int:
         )
         return 0
 
+    if args.cmd == "prewarm":
+        if args.preset not in MODEL_PRESETS:
+            sys.stderr.write(f"Unknown preset: {args.preset}\n")
+            return 2
+        spec = JobSpec(
+            job_id=args.job_id,
+            provider=args.provider,
+            kind="prewarm",
+            method=None,
+            config_text=None,
+            overrides=(),
+            child_argv=(),
+            heartbeat_mode="supervisor",
+            output_job_id=args.job_id,
+            gpu=None,
+            timeout_min=90,
+            usd_per_hour=None,
+            max_spend_usd=None,
+            probe_grid=(),
+            probe_steps=0,
+            env={"EXP_ALIGN_PRESET": args.preset},
+            git_sha="HEAD",
+            image_tag=HOPPER_IMAGE,
+        )
+        args_bucket = args.bucket or "user/bucket"
+        if args.dry_run:
+            cmd = (
+                build_hf_jobs_command(spec, bucket=args_bucket, dry_run=True)
+                if args.provider == "hf_jobs"
+                else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
+            )
+            emit_final_json({"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": args.job_id, "provider": args.provider, "kind": "prewarm", "dry_run": True, "command": cmd, "wall_sec": round(time.monotonic() - t0, 4)})
+            return 0
+        sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
+        return 3
+
     if not re.fullmatch(JOB_ID_PATTERN, args.job_id):
         sys.stderr.write(f"Invalid job_id: {args.job_id}\n")
         return 2
@@ -1262,6 +1470,74 @@ def _main(argv: Sequence[str]) -> int:
     if args.provider == "hf_jobs" and not args.bucket:
         sys.stderr.write("--bucket is required on hf_jobs\n")
         return 2
+
+    if args.cmd == "run":
+        child_argv = ("python", args.script, *args.arg)
+        spec = JobSpec(
+            job_id=args.job_id,
+            provider=args.provider,
+            kind="script",
+            method=None,
+            config_text=None,
+            overrides=(),
+            child_argv=child_argv,
+            heartbeat_mode="child",
+            output_job_id=args.job_id,
+            gpu=args.gpu,
+            timeout_min=args.timeout_min,
+            usd_per_hour=None,
+            max_spend_usd=args.max_spend_usd,
+            probe_grid=(),
+            probe_steps=0,
+            env={},
+            git_sha="HEAD",
+            image_tag=resolve_image_tag(args.gpu),
+        )
+        if args.dry_run:
+            cmd = (
+                build_hf_jobs_command(spec, bucket=args.bucket or "user/bucket", secrets=args.hf_secret, dry_run=True)
+                if args.provider == "hf_jobs"
+                else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
+            )
+            emit_final_json({"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": args.job_id, "provider": args.provider, "kind": "script", "dry_run": True, "command": cmd, "wall_sec": round(time.monotonic() - t0, 4)})
+            return 0
+        sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
+        return 3
+
+    if args.cmd == "probe":
+        rendered_probe = render_config(args.config, preset=args.preset, dataset=args.dataset, output_job_id=args.job_id)
+        probe_grid = _parse_probe_grid(args.grid)
+        spec = JobSpec(
+            job_id=args.job_id,
+            provider=args.provider,
+            kind="probe",
+            method=args.method,
+            config_text=rendered_probe,
+            overrides=(),
+            child_argv=(),
+            heartbeat_mode="supervisor",
+            output_job_id=args.job_id,
+            gpu=args.gpu,
+            timeout_min=args.timeout_min,
+            usd_per_hour=args.usd_per_hour,
+            max_spend_usd=args.max_spend_usd,
+            probe_grid=probe_grid,
+            probe_steps=args.steps,
+            env={},
+            git_sha="HEAD",
+            image_tag=resolve_image_tag(args.gpu),
+        )
+        if args.dry_run:
+            cmd = (
+                build_hf_jobs_command(spec, bucket=args.bucket or "user/bucket", dry_run=True)
+                if args.provider == "hf_jobs"
+                else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
+            )
+            emit_final_json({"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": args.job_id, "provider": args.provider, "kind": "probe", "dry_run": True, "command": cmd, "wall_sec": round(time.monotonic() - t0, 4)})
+            return 0
+        sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
+        return 3
+
     if args.gpu == "rtx-pro-6000" and not args.probe_json:
         sys.stderr.write("--probe-json is required before training on rtx-pro-6000\n")
         return 2
