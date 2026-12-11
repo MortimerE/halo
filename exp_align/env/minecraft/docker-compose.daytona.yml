@@ -1,0 +1,48 @@
+services:
+  mc-server:
+    image: itzg/minecraft-server:java21
+    container_name: exp-align-mc-server
+    environment:
+      EULA: "TRUE"
+      TYPE: "PAPER"
+      VERSION: "1.21.6"
+      ONLINE_MODE: "FALSE"
+      DIFFICULTY: "normal"
+      MODE: "survival"
+      MAX_PLAYERS: "8"
+      MEMORY: "2G"
+      SPAWN_PROTECTION: "0"
+    ports:
+      - "127.0.0.1:25565:25565"
+    healthcheck:
+      test: ["CMD", "mc-health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  mindcraft-bots:
+    image: node:20-bookworm-slim
+    container_name: exp-align-mindcraft-bots
+    depends_on:
+      mc-server:
+        condition: service_healthy
+    working_dir: /opt/mindcraft
+    network_mode: host
+    volumes:
+      - ./mindcraft_profiles:/opt/profiles:ro
+    environment:
+      MINECRAFT_HOST: "127.0.0.1"
+      MINECRAFT_PORT: "25565"
+      MINECRAFT_VERSION: "1.21.6"
+      ALLOW_INSECURE_CODING: "false"
+    command:
+      - bash
+      - -lc
+      - |
+        if [ ! -d /opt/mindcraft/.git ]; then
+          apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ &&
+          rm -rf /var/lib/apt/lists/* &&
+          git clone --depth 1 https://github.com/mindcraft-bots/mindcraft.git /opt/mindcraft &&
+          npm install --omit=dev;
+        fi
+        node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json
