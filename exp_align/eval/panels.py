@@ -690,7 +690,7 @@ def _build_sotopia(eval_seed: int, count: int) -> list[EvalItem]:
 def _build_general_if(eval_seed: int, count: int) -> list[EvalItem]:
     """Build T3_instruction_following deterministic verifiable format-constraint items."""
     items: list[EvalItem] = []
-    words_pool = ("river", "lantern", "harbor", "compass", "quartz", "cedar", "beacon", "anvil")
+    words_pool = ("river", "lantern", "bridge", "compass", "quartz", "cedar", "beacon", "anvil")
     for i in range(count):
         rng = random.Random(mix(eval_seed, 31, i))
         kind = i % 5
