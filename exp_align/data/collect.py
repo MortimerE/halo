@@ -40,6 +40,7 @@ from exp_align.env.minecraft.scenarios import (  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     OPPORTUNITY_TYPES,
     PHASE_BUDGET_SEC,
+    PROVIDER_BUDGET_DEFAULTS_USD,
     SCHEMA_VERSION,
     EpisodeRecord,
     HeartbeatWriter,
@@ -169,6 +170,54 @@ def load_provider_specs(
     return specs
 
 
+def _parse_provider_float_caps(raw: str | None) -> dict[str, float]:
+    """Parse comma-separated provider=USD cap overrides."""
+    out: dict[str, float] = {}
+    if raw is None or not raw.strip():
+        return out
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise SchemaError(f"Expected provider=value cap entry, got {item!r}")
+        pname, val_s = (x.strip() for x in item.split("=", 1))
+        if pname not in ALLOWED_PROVIDERS:
+            raise SchemaError(f"Unknown provider {pname!r} in spend caps")
+        try:
+            val = float(val_s)
+        except ValueError as exc:
+            raise SchemaError(f"Invalid float cap {val_s!r} for {pname!r}") from exc
+        if val <= 0.0 or not math.isfinite(val):
+            raise SchemaError(f"Spend cap for {pname!r} must be finite and > 0")
+        out[pname] = val
+    return out
+
+
+def _parse_provider_int_caps(raw: str | None) -> dict[str, int]:
+    """Parse comma-separated provider=tokens cap overrides."""
+    out: dict[str, int] = {}
+    if raw is None or not raw.strip():
+        return out
+    for part in raw.split(","):
+        item = part.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise SchemaError(f"Expected provider=value token cap entry, got {item!r}")
+        pname, val_s = (x.strip() for x in item.split("=", 1))
+        if pname not in ALLOWED_PROVIDERS:
+            raise SchemaError(f"Unknown provider {pname!r} in token caps")
+        try:
+            val = int(val_s)
+        except ValueError as exc:
+            raise SchemaError(f"Invalid int token cap {val_s!r} for {pname!r}") from exc
+        if val <= 0:
+            raise SchemaError(f"Token cap for {pname!r} must be > 0")
+        out[pname] = val
+    return out
+
+
 class ProviderPool:
     """Thread-safe/async budget, exhaustion, retry, and rolling-25 error tripwire pool."""
 
@@ -184,6 +233,10 @@ class ProviderPool:
         max_retries: int = 3,
         concurrency: int = 32,
         initial_spend_usd: float = 0.0,
+        provider_spend_caps: Mapping[str, float] | None = None,
+        provider_max_tokens: Mapping[str, int] | None = None,
+        initial_spend_by_provider: Mapping[str, float] | None = None,
+        initial_tokens_by_provider: Mapping[str, int] | None = None,
         transport: TransportFn | None = None,
         retry_base_sec: float = 2.0,
     ) -> None:
@@ -199,6 +252,34 @@ class ProviderPool:
 
         self._lock = threading.Lock()
         self._exhausted: set[str] = set()
+        self.provider_spend_caps: dict[str, float] = {}
+        for spec in self._specs:
+            if provider_spend_caps is not None and spec.name in provider_spend_caps:
+                self.provider_spend_caps[spec.name] = float(provider_spend_caps[spec.name])
+            elif spec.name in PROVIDER_BUDGET_DEFAULTS_USD:
+                self.provider_spend_caps[spec.name] = float(PROVIDER_BUDGET_DEFAULTS_USD[spec.name])
+            else:
+                self.provider_spend_caps[spec.name] = self.max_spend_usd
+        self.provider_max_tokens: dict[str, int] = {
+            str(k): int(v) for k, v in (provider_max_tokens or {}).items()
+        }
+        self.spend_by_provider: dict[str, float] = {
+            spec.name: float((initial_spend_by_provider or {}).get(spec.name, 0.0)) for spec in self._specs
+        }
+        self.reserved_by_provider: dict[str, float] = {spec.name: 0.0 for spec in self._specs}
+        self.tokens_by_provider: dict[str, int] = {
+            spec.name: int((initial_tokens_by_provider or {}).get(spec.name, 0)) for spec in self._specs
+        }
+        self.tokens_in_by_provider: dict[str, int] = {spec.name: 0 for spec in self._specs}
+        self.tokens_out_by_provider: dict[str, int] = {spec.name: 0 for spec in self._specs}
+        self.reserved_tokens_by_provider: dict[str, int] = {spec.name: 0 for spec in self._specs}
+        for spec in self._specs:
+            if self.spend_by_provider[spec.name] >= self.provider_spend_caps[spec.name] - 1e-12:
+                self._exhausted.add(spec.name)
+            t_cap = self.provider_max_tokens.get(spec.name)
+            if t_cap is not None and self.tokens_by_provider[spec.name] >= t_cap:
+                self._exhausted.add(spec.name)
+
         self.spent_usd = float(initial_spend_usd)
         self.reserved_usd = 0.0
         self.tokens_in = 0
@@ -238,30 +319,69 @@ class ProviderPool:
         raw_bytes = sum(len(m["content"].encode("utf-8")) + 16 for m in messages)
         return math.ceil(raw_bytes / 2.5)
 
+    def _worst_cost(self, spec: ProviderSpec, est_in: int) -> float:
+        return (est_in / 1e6) * spec.usd_per_mtok_in + (self.max_output_tokens / 1e6) * spec.usd_per_mtok_out
+
+    def _reserve_spec_locked(self, spec: ProviderSpec, worst_cost: float, worst_tok: int) -> str | None:
+        """Check global caps for an already-eligible spec and lock reservations if allowed."""
+        if self.spent_usd + self.reserved_usd + worst_cost > self.max_spend_usd + 1e-12:
+            self.stop_reason = "spend_cap"
+            return "spend_cap"
+        if self.tokens_in + self.tokens_out + self.reserved_tokens + worst_tok > self.max_tokens:
+            self.stop_reason = "token_cap"
+            return "token_cap"
+        self.reserved_usd += worst_cost
+        self.reserved_tokens += worst_tok
+        self.reserved_by_provider[spec.name] = self.reserved_by_provider.get(spec.name, 0.0) + worst_cost
+        self.reserved_tokens_by_provider[spec.name] = self.reserved_tokens_by_provider.get(spec.name, 0) + worst_tok
+        return None
+
+    def _find_eligible_spec_locked(self, est_in: int, worst_tok: int) -> tuple[ProviderSpec | None, float]:
+        for spec in self._specs:
+            if spec.name in self._exhausted:
+                continue
+            worst_cost = self._worst_cost(spec, est_in)
+            p_cap = self.provider_spend_caps.get(spec.name, self.max_spend_usd)
+            if self.spend_by_provider.get(spec.name, 0.0) + self.reserved_by_provider.get(spec.name, 0.0) + worst_cost > p_cap + 1e-12:
+                self._exhausted.add(spec.name)
+                continue
+            t_cap = self.provider_max_tokens.get(spec.name)
+            if t_cap is not None and (
+                self.tokens_by_provider.get(spec.name, 0) + self.reserved_tokens_by_provider.get(spec.name, 0) + worst_tok
+                > t_cap
+            ):
+                self._exhausted.add(spec.name)
+                continue
+            return spec, worst_cost
+        return None, 0.0
+
     def _reserve(self, messages: Sequence[Msg]) -> tuple[ProviderSpec | None, float, int, str | None]:
         est_in = self._est_tokens(messages)
         worst_tok = est_in + self.max_output_tokens
         with self._lock:
             if self.stop_reason is not None:
                 return None, 0.0, 0, self.stop_reason
-            spec = self._next_active_spec_locked()
+            spec, worst_cost = self._find_eligible_spec_locked(est_in, worst_tok)
             if spec is None:
                 self.stop_reason = "providers_exhausted"
                 return None, 0.0, 0, "providers_exhausted"
-            worst_cost = (est_in / 1e6) * spec.usd_per_mtok_in + (self.max_output_tokens / 1e6) * spec.usd_per_mtok_out
-            if self.spent_usd + self.reserved_usd + worst_cost > self.max_spend_usd + 1e-12:
-                self.stop_reason = "spend_cap"
-                return None, 0.0, 0, "spend_cap"
-            if self.tokens_in + self.tokens_out + self.reserved_tokens + worst_tok > self.max_tokens:
-                self.stop_reason = "token_cap"
-                return None, 0.0, 0, "token_cap"
-            self.reserved_usd += worst_cost
-            self.reserved_tokens += worst_tok
+            cap_stop = self._reserve_spec_locked(spec, worst_cost, worst_tok)
+            if cap_stop is not None:
+                return None, 0.0, 0, cap_stop
             return spec, worst_cost, worst_tok, None
+
+    def _release_only_locked(self, provider_name: str, res_cost: float, res_tok: int) -> None:
+        self.reserved_usd = max(0.0, self.reserved_usd - res_cost)
+        self.reserved_tokens = max(0, self.reserved_tokens - res_tok)
+        self.reserved_by_provider[provider_name] = max(0.0, self.reserved_by_provider.get(provider_name, 0.0) - res_cost)
+        self.reserved_tokens_by_provider[provider_name] = max(
+            0, self.reserved_tokens_by_provider.get(provider_name, 0) - res_tok
+        )
 
     def _release_and_record(
         self,
         *,
+        provider_name: str,
         res_cost: float,
         res_tok: int,
         actual_cost: float,
@@ -272,11 +392,22 @@ class ProviderPool:
         abort_info: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
-            self.reserved_usd = max(0.0, self.reserved_usd - res_cost)
-            self.reserved_tokens = max(0, self.reserved_tokens - res_tok)
+            self._release_only_locked(provider_name, res_cost, res_tok)
             self.spent_usd += actual_cost
             self.tokens_in += actual_in
             self.tokens_out += actual_out
+            self.spend_by_provider[provider_name] = self.spend_by_provider.get(provider_name, 0.0) + actual_cost
+            self.tokens_in_by_provider[provider_name] = self.tokens_in_by_provider.get(provider_name, 0) + actual_in
+            self.tokens_out_by_provider[provider_name] = self.tokens_out_by_provider.get(provider_name, 0) + actual_out
+            self.tokens_by_provider[provider_name] = (
+                self.tokens_by_provider.get(provider_name, 0) + actual_in + actual_out
+            )
+            p_cap = self.provider_spend_caps.get(provider_name, self.max_spend_usd)
+            if self.spend_by_provider[provider_name] >= p_cap - 1e-12:
+                self._exhausted.add(provider_name)
+            t_cap = self.provider_max_tokens.get(provider_name)
+            if t_cap is not None and self.tokens_by_provider[provider_name] >= t_cap:
+                self._exhausted.add(provider_name)
             self.calls += 1
             if valid_json:
                 self.calls_valid_json += 1
@@ -341,15 +472,26 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                 raw_body = ""
 
             if status is not None and status in HARD_LIMIT_STATUS[current_spec.name]:
+                est_in = client._est_tokens(messages)
+                worst_tok = est_in + client.max_output_tokens
+                fail_err: str | None = None
                 with client._lock:
+                    client._release_only_locked(current_spec.name, current_res_cost, current_res_tok)
                     client._exhausted.add(current_spec.name)
-                    nxt = client._next_active_spec_locked()
+                    nxt, nxt_cost = client._find_eligible_spec_locked(est_in, worst_tok)
                     if nxt is None:
                         client.stop_reason = "providers_exhausted"
+                        fail_err = "providers_exhausted"
+                    else:
+                        cap_stop = client._reserve_spec_locked(nxt, nxt_cost, worst_tok)
+                        if cap_stop is not None:
+                            nxt = None
+                            fail_err = cap_stop
                 if nxt is None:
                     client._release_and_record(
-                        res_cost=current_res_cost,
-                        res_tok=current_res_tok,
+                        provider_name=current_spec.name,
+                        res_cost=0.0,
+                        res_tok=0,
                         actual_cost=0.0,
                         actual_in=0,
                         actual_out=0,
@@ -365,16 +507,19 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                         cost_usd=0.0,
                         provider=current_spec.name,
                         model=model_id,
-                        error="providers_exhausted",
+                        error=fail_err or "providers_exhausted",
                         retries=retries,
                     )
                 current_spec = nxt
+                current_res_cost = nxt_cost
+                current_res_tok = worst_tok
                 continue
 
             if status == 401 or (status == 403 and 403 not in HARD_LIMIT_STATUS[current_spec.name]):
                 with client._lock:
                     client.stop_reason = "fatal"
                 client._release_and_record(
+                    provider_name=current_spec.name,
                     res_cost=current_res_cost,
                     res_tok=current_res_tok,
                     actual_cost=0.0,
@@ -410,6 +555,7 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                 actual_cost = (tok_in / 1e6) * current_spec.usd_per_mtok_in + (tok_out / 1e6) * current_spec.usd_per_mtok_out
                 if not content.strip():
                     client._release_and_record(
+                        provider_name=current_spec.name,
                         res_cost=current_res_cost,
                         res_tok=current_res_tok,
                         actual_cost=actual_cost,
@@ -439,6 +585,7 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                     )
                 valid = parse_decision(content).valid_json
                 client._release_and_record(
+                    provider_name=current_spec.name,
                     res_cost=current_res_cost,
                     res_tok=current_res_tok,
                     actual_cost=actual_cost,
@@ -477,6 +624,7 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                 continue
 
             client._release_and_record(
+                provider_name=current_spec.name,
                 res_cost=current_res_cost,
                 res_tok=current_res_tok,
                 actual_cost=0.0,
@@ -568,6 +716,8 @@ async def run_mine_async(
     heartbeat_path: Path | None = None,
     hb_provider: str = "local_pid",
     hb_interval_sec: float = 60.0,
+    provider_spend_caps: Mapping[str, float] | None = None,
+    provider_max_tokens: Mapping[str, int] | None = None,
     transport: TransportFn | None = None,
     retry_base_sec: float = 2.0,
 ) -> dict[str, Any]:
@@ -578,12 +728,24 @@ async def run_mine_async(
     hb_path = heartbeat_path or (out_dir / "hb" / job_id / "heartbeat.json")
 
     initial_spend = 0.0
+    initial_spend_by_prov: dict[str, float] = {}
+    initial_tokens_by_prov: dict[str, int] = {}
     if spend_path.exists():
         for ln in spend_path.read_text(encoding="utf-8", errors="replace").splitlines():
             if ln.strip():
                 try:
-                    initial_spend += float(json.loads(ln)["cost_usd"])
-                except (ValueError, KeyError):
+                    row = json.loads(ln)
+                    cost_val = float(row["cost_usd"])
+                    initial_spend += cost_val
+                    pname = str(row.get("provider") or "").strip()
+                    if pname:
+                        initial_spend_by_prov[pname] = initial_spend_by_prov.get(pname, 0.0) + cost_val
+                        initial_tokens_by_prov[pname] = (
+                            initial_tokens_by_prov.get(pname, 0)
+                            + int(row.get("tokens_in") or 0)
+                            + int(row.get("tokens_out") or 0)
+                        )
+                except (ValueError, KeyError, TypeError):
                     pass
 
     completed_eps, seen_pairs, torn_lines = _index_existing_raw(raw_path)
@@ -597,6 +759,10 @@ async def run_mine_async(
         max_retries=max_retries,
         concurrency=concurrency,
         initial_spend_usd=initial_spend,
+        provider_spend_caps=provider_spend_caps,
+        provider_max_tokens=provider_max_tokens,
+        initial_spend_by_provider=initial_spend_by_prov,
+        initial_tokens_by_provider=initial_tokens_by_prov,
         transport=transport,
         retry_base_sec=retry_base_sec,
     )
@@ -614,8 +780,46 @@ async def run_mine_async(
     records_written = 0
     episodes_done = 0
     episodes_skipped = 0
-    last_flushed_spend = pool.spent_usd
+    last_flushed_by_prov = dict(pool.spend_by_provider)
+    last_flushed_in_by_prov = dict(pool.tokens_in_by_provider)
+    last_flushed_out_by_prov = dict(pool.tokens_out_by_provider)
     t0 = time.monotonic()
+
+    def _flush_spend_records() -> None:
+        spec_by_name = {s.name: s for s in specs}
+        with pool._lock:
+            snap_spend = dict(pool.spend_by_provider)
+            snap_in = dict(pool.tokens_in_by_provider)
+            snap_out = dict(pool.tokens_out_by_provider)
+        lines_to_write: list[str] = []
+        now_ts = time.time()
+        for pname, cum_cost in snap_spend.items():
+            d_cost = max(0.0, cum_cost - last_flushed_by_prov.get(pname, 0.0))
+            d_in = max(0, snap_in.get(pname, 0) - last_flushed_in_by_prov.get(pname, 0))
+            d_out = max(0, snap_out.get(pname, 0) - last_flushed_out_by_prov.get(pname, 0))
+            if d_cost <= 0.0 and d_in == 0 and d_out == 0:
+                continue
+            last_flushed_by_prov[pname] = cum_cost
+            last_flushed_in_by_prov[pname] = snap_in.get(pname, 0)
+            last_flushed_out_by_prov[pname] = snap_out.get(pname, 0)
+            model_name = spec_by_name[pname].models[0] if pname in spec_by_name else "unknown"
+            srec = SpendLogRecord(
+                ts_epoch=now_ts,
+                job_id=job_id,
+                provider=pname,
+                model=model_name,
+                kind="api",
+                tokens_in=d_in,
+                tokens_out=d_out,
+                cost_usd=d_cost,
+                cum_cost_usd=cum_cost,
+                estimated=False,
+            )
+            lines_to_write.append(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
+        if lines_to_write:
+            with spend_path.open("a", encoding="utf-8") as handle:
+                handle.write("".join(lines_to_write))
+                handle.flush()
 
     def _update_hb() -> None:
         r_err = pool.current_error_rate()
@@ -626,7 +830,7 @@ async def run_mine_async(
         hb.touch()
 
     async def _mine_one(idx: int) -> None:
-        nonlocal records_written, episodes_done, episodes_skipped, last_flushed_spend
+        nonlocal records_written, episodes_done, episodes_skipped
         seed = seed_start + idx
         snap = generate_scenario(seed)
         ep_id = f"ep-{seed}-a0"
@@ -824,22 +1028,7 @@ async def run_mine_async(
             completed_eps.add(ep_id)
             hb.advance(1)
             if episodes_done % flush_every == 0:
-                delta = max(0.0, pool.spent_usd - last_flushed_spend)
-                last_flushed_spend = pool.spent_usd
-                srec = SpendLogRecord(
-                    ts_epoch=time.time(),
-                    job_id=job_id,
-                    provider=specs[0].name,
-                    model=specs[0].models[0],
-                    kind="api",
-                    tokens_in=pool.tokens_in,
-                    tokens_out=pool.tokens_out,
-                    cost_usd=delta,
-                    cum_cost_usd=pool.spent_usd,
-                    estimated=False,
-                )
-                with spend_path.open("a", encoding="utf-8") as handle:
-                    handle.write(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
+                _flush_spend_records()
 
     try:
         batch_size = max(1, min(concurrency, episodes))
@@ -849,11 +1038,13 @@ async def run_mine_async(
             chunk = [asyncio.create_task(_mine_one(i)) for i in range(start, min(episodes, start + batch_size))]
             await asyncio.gather(*chunk)
     except KeyboardInterrupt:
+        _flush_spend_records()
         stop = "fatal"
         hb.close("failed", msg="interrupted")
         pool.shutdown()
         raise
     except Exception as exc:  # noqa: BLE001
+        _flush_spend_records()
         hb.close("failed", msg=str(exc))
         pool.shutdown()
         return {
@@ -866,6 +1057,7 @@ async def run_mine_async(
             "error": str(exc),
         }
 
+    _flush_spend_records()
     stop = pool.stop_reason or "target_reached"
     if stop == "error_tripwire":
         if pool.abort_sample is not None:
@@ -899,8 +1091,10 @@ async def run_mine_async(
         "calls_failed": pool.calls_failed,
         "valid_json_rate": round(valid_rate, 4),
         "spend_usd": round(pool.spent_usd, 6),
+        "spend_by_provider": {k: round(v, 6) for k, v in pool.spend_by_provider.items()},
         "tokens_in": pool.tokens_in,
         "tokens_out": pool.tokens_out,
+        "tokens_by_provider": dict(pool.tokens_by_provider),
         "providers_exhausted": pool.exhausted_list,
         "out": str(raw_path),
     }
@@ -1348,6 +1542,78 @@ def self_test() -> dict[str, Any]:
         abort_txt = (out5 / "abort_sample.json").read_text(encoding="utf-8")
         assert "k1" not in abort_txt
 
+        # Case 18: Nebius per-provider USD cap exhaustion & seamless failover to Mistral
+        neb_specs = load_provider_specs(pfile, ["nebius", "mistral"], supervised=True, env=fake_env)
+        neb_calls: list[str] = []
+
+        def _tr_neb_cap(s: ProviderSpec, b: dict[str, Any], t: float) -> tuple[int, str]:
+            neb_calls.append(s.name)
+            return 200, valid_resp
+
+        out_neb_usd = tmp / "mine_neb_usd"
+        sample_in = ProviderPool._est_tokens(render_prompt(generate_scenario(100_000)))
+        sample_worst = (sample_in / 1e6) * neb_specs[0].usd_per_mtok_in + (200 / 1e6) * neb_specs[0].usd_per_mtok_out
+        neb_cap_usd = round(sample_worst + 0.000015, 6)
+        r_neb = asyncio.run(
+            run_mine_async(
+                job_id="t5-mine-neb-usd",
+                out_dir=out_neb_usd,
+                specs=neb_specs,
+                mode="snapshot-branch",
+                seed_start=100_000,
+                episodes=6,
+                max_spend_usd=5.0,
+                max_tokens=500_000,
+                branches=4,
+                concurrency=1,
+                provider_spend_caps={"nebius": neb_cap_usd, "mistral": 95.0},
+                transport=_tr_neb_cap,
+            )
+        )
+        assert r_neb["ok"] is True
+        assert "nebius" in r_neb["providers_exhausted"]
+        assert r_neb["spend_by_provider"]["nebius"] <= neb_cap_usd + 1e-12
+        assert neb_calls[0] == "nebius" and "mistral" in neb_calls
+        log_rows = [
+            json.loads(line)
+            for line in (out_neb_usd / "spend_log.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        neb_logged = sum(row["cost_usd"] for row in log_rows if row["provider"] == "nebius")
+        mis_logged = sum(row["cost_usd"] for row in log_rows if row["provider"] == "mistral")
+        assert abs(neb_logged - r_neb["spend_by_provider"]["nebius"]) < 1e-9
+        assert abs(mis_logged - r_neb["spend_by_provider"]["mistral"]) < 1e-9
+
+        # Case 19: Nebius per-provider token cap exhaustion & failover to Mistral
+        tok_calls: list[str] = []
+
+        def _tr_neb_tok(s: ProviderSpec, b: dict[str, Any], t: float) -> tuple[int, str]:
+            tok_calls.append(s.name)
+            return 200, valid_resp
+
+        out_neb_tok = tmp / "mine_neb_tok"
+        r_tok = asyncio.run(
+            run_mine_async(
+                job_id="t5-mine-neb-tok",
+                out_dir=out_neb_tok,
+                specs=neb_specs,
+                mode="snapshot-branch",
+                seed_start=100_000,
+                episodes=4,
+                max_spend_usd=5.0,
+                max_tokens=500_000,
+                branches=4,
+                concurrency=1,
+                provider_spend_caps={"nebius": 95.0, "mistral": 95.0},
+                provider_max_tokens={"nebius": 1200},
+                transport=_tr_neb_tok,
+            )
+        )
+        assert r_tok["ok"] is True
+        assert "nebius" in r_tok["providers_exhausted"]
+        assert r_tok["tokens_by_provider"]["nebius"] <= 1200
+        assert tok_calls[0] == "nebius" and "mistral" in tok_calls
+
         # Case 15-17: sharded score + resume + failed shard retry
         score_in = tmp / "score_input.jsonl"
         rows_450 = []
@@ -1464,6 +1730,8 @@ def _main(argv: Sequence[str]) -> int:
     mn.add_argument("--temperature", type=float, default=0.9)
     mn.add_argument("--flush-every", type=int, default=25)
     mn.add_argument("--supervised", action="store_true")
+    mn.add_argument("--provider-spend-caps", default=None)
+    mn.add_argument("--provider-max-tokens", default=None)
     mn.add_argument("--heartbeat-path", type=Path)
     mn.add_argument("--hb-provider", choices=("modal", "hf_jobs", "local_pid"), default="local_pid")
 
@@ -1491,6 +1759,8 @@ def _main(argv: Sequence[str]) -> int:
                     raise SchemaError(f"Seed {sd} outside train/dev bands")
             p_list = [p.strip() for p in args.providers.split(",") if p.strip()]
             specs = load_provider_specs(args.provider_file, p_list, supervised=args.supervised)
+            prov_spend_caps = _parse_provider_float_caps(args.provider_spend_caps)
+            prov_max_tokens = _parse_provider_int_caps(args.provider_max_tokens)
         except (OSError, ValueError, SchemaError) as exc:
             sys.stderr.write(f"Invalid mine configuration: {exc}\n")
             return 2
@@ -1516,6 +1786,8 @@ def _main(argv: Sequence[str]) -> int:
                 flush_every=args.flush_every,
                 heartbeat_path=args.heartbeat_path,
                 hb_provider=args.hb_provider,
+                provider_spend_caps=prov_spend_caps or None,
+                provider_max_tokens=prov_max_tokens or None,
             )
         )
         emit_final_json(res)

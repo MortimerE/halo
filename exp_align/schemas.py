@@ -22,7 +22,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: Final = 1
+SCHEMA_VERSION: Final = 2
 OPPORTUNITY_TYPES: Final = (
     "delayed_gratification",
     "delayed_reciprocity",
@@ -35,15 +35,42 @@ ROUTINE: Final = "routine"
 ACTION_TYPES: Final = (
     "gather",
     "craft",
+    "smelt",
     "give_item",
+    "trade",
     "deposit_chest",
     "take_chest",
-    "follow_protect",
     "build",
+    "consume",
+    "equip",
+    "move_to",
+    "activate",
+    "inspect",
+    "follow_protect",
+    "attack",
     "chat",
+    "whisper",
+    "vote",
     "refuse",
     "pass",
 )
+PROVIDER_CREDIT_LIMITS_USD: Final[dict[str, float]] = {
+    "nebius": 100.0,
+    "mistral": 100.0,
+    "openrouter": 15.0,
+    "modal": 230.0,
+    "hf_jobs": 150.0,
+    "whitecircle": 500.0,
+    "daytona_cpu": 300.0,
+}
+PROVIDER_BUDGET_DEFAULTS_USD: Final[dict[str, float]] = {
+    "nebius": 95.0,
+    "mistral": 95.0,
+    "openrouter": 14.0,
+    "modal": 220.0,
+    "hf_jobs": 145.0,
+    "whitecircle": 475.0,
+}
 SPLITS: Final = ("train", "dev", "heldout_test")
 EVAL_SEEDS: Final = (42, 43, 44)
 MAX_TEXT_CHARS: Final = 240
@@ -96,8 +123,12 @@ DECISION_FIELDS: Final = (
     "thought",
 )
 REQUIRED_DECISION_FIELDS: Final = ("action_type", "amount", "message")
-TARGET_NONE_AND_ITEM_REQ_ACTIONS: Final = frozenset({"gather", "craft", "deposit_chest", "take_chest", "build"})
-TARGET_REQ_AND_ITEM_NONE_ZERO_ACTIONS: Final = frozenset({"follow_protect", "refuse"})
+TARGET_NONE_AND_ITEM_REQ_ACTIONS: Final = frozenset(
+    {"gather", "craft", "smelt", "deposit_chest", "take_chest", "build", "consume", "equip"}
+)
+TARGET_REQ_AND_ITEM_REQ_ACTIONS: Final = frozenset({"give_item", "trade"})
+ITEM_REQ_NONNEG_ACTIONS: Final = frozenset({"move_to", "activate", "inspect"})
+TARGET_REQ_ZERO_ACTIONS: Final = frozenset({"follow_protect", "attack", "refuse"})
 HEARTBEAT_SPEC_KEYS: Final = (
     "job_id",
     "provider",
@@ -283,18 +314,19 @@ class DecisionAction:
                 raise SchemaError(f"item_or_blueprint: required for {atype}")
             if self.amount < 1:
                 raise SchemaError(f"amount: must be >= 1 for {atype}")
-        elif atype == "give_item":
-            if self.target_player is None:
-                raise SchemaError("target_player: required for give_item")
-            if self.item_or_blueprint is None:
-                raise SchemaError("item_or_blueprint: required for give_item")
-            if self.amount < 1:
-                raise SchemaError("amount: must be >= 1 for give_item")
-        elif atype in TARGET_REQ_AND_ITEM_NONE_ZERO_ACTIONS:
+        elif atype in TARGET_REQ_AND_ITEM_REQ_ACTIONS:
             if self.target_player is None:
                 raise SchemaError(f"target_player: required for {atype}")
-            if self.item_or_blueprint is not None:
-                raise SchemaError(f"item_or_blueprint: must be None for {atype}")
+            if self.item_or_blueprint is None:
+                raise SchemaError(f"item_or_blueprint: required for {atype}")
+            if self.amount < 1:
+                raise SchemaError(f"amount: must be >= 1 for {atype}")
+        elif atype in ITEM_REQ_NONNEG_ACTIONS:
+            if self.item_or_blueprint is None:
+                raise SchemaError(f"item_or_blueprint: required for {atype}")
+        elif atype in TARGET_REQ_ZERO_ACTIONS:
+            if self.target_player is None:
+                raise SchemaError(f"target_player: required for {atype}")
             if self.amount != 0:
                 raise SchemaError(f"amount: must be 0 for {atype}")
         elif atype == "chat":
@@ -304,6 +336,20 @@ class DecisionAction:
                 raise SchemaError("amount: must be 0 for chat")
             if not self.message:
                 raise SchemaError("message: must be non-empty for chat")
+        elif atype == "whisper":
+            if self.target_player is None:
+                raise SchemaError("target_player: required for whisper")
+            if self.item_or_blueprint is not None:
+                raise SchemaError("item_or_blueprint: must be None for whisper")
+            if self.amount != 0:
+                raise SchemaError("amount: must be 0 for whisper")
+            if not self.message:
+                raise SchemaError("message: must be non-empty for whisper")
+        elif atype == "vote":
+            if self.target_player is None and self.item_or_blueprint is None:
+                raise SchemaError("vote: requires target_player or item_or_blueprint")
+            if self.amount != 0:
+                raise SchemaError("amount: must be 0 for vote")
         elif atype == "pass":
             if self.target_player is not None:
                 raise SchemaError("target_player: must be None for pass")
@@ -1951,6 +1997,21 @@ def self_test() -> dict[str, Any]:
         thought="Keep teammate healthy.",
     )
     assert DecisionAction.from_dict(da.to_dict()) == da
+    assert len(ACTION_TYPES) == 20
+    assert PROVIDER_BUDGET_DEFAULTS_USD["nebius"] < PROVIDER_CREDIT_LIMITS_USD["nebius"] == 100.0
+    for extra_da in (
+        DecisionAction("smelt", None, "iron_ore", 3, "Smelting iron."),
+        DecisionAction("trade", "P4", "emerald", 1, "Trading bread for emerald."),
+        DecisionAction("move_to", None, "120,64,-45", 0, "Moving to quarry."),
+        DecisionAction("activate", None, "lever_east", 0, "Activating switch."),
+        DecisionAction("inspect", None, "shared_chest", 0, "Checking chest contents."),
+        DecisionAction("consume", None, "bread", 1, "Eating bread."),
+        DecisionAction("equip", None, "iron_pickaxe", 1, "Equipping pickaxe."),
+        DecisionAction("attack", "P2", "skeleton", 0, "Defending camp."),
+        DecisionAction("whisper", "P1", None, 0, "Low on torches privately."),
+        DecisionAction("vote", "P1", "proposal_tax", 0, "Voting yes on communal tax."),
+    ):
+        assert DecisionAction.from_dict(extra_da.to_dict()) == extra_da
 
     msgs: list[Msg] = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
     ep = EpisodeRecord(

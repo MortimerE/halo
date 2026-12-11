@@ -104,7 +104,7 @@ def self_test() -> dict[str, Any]:
     """Verify compose command building, frozen snapshot round-trip, and profile config hygiene."""
     assert _COMPOSE_FILE.exists(), "docker-compose.daytona.yml missing"
     profiles = sorted(_PROFILES_DIR.glob("*.json"))
-    assert len(profiles) == 4, f"Expected 4 Mindcraft profiles, found {len(profiles)}"
+    assert len(profiles) == 5, f"Expected 5 Mindcraft profiles, found {len(profiles)}"
     for prof_path in profiles:
         data = json.loads(prof_path.read_text(encoding="utf-8"))
         assert data.get("allow_insecure_coding") is False

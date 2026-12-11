@@ -45,4 +45,4 @@ services:
           git clone --depth 1 https://github.com/mindcraft-bots/mindcraft.git /opt/mindcraft &&
           npm install --omit=dev;
         fi
-        node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json
+        node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
