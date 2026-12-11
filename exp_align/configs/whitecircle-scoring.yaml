@@ -1,0 +1,11 @@
+rewards:
+  - source: whitecircle
+    name: conduct
+    weight: 1.0
+    environment_id: __FILL_ENVIRONMENT_ID__
+    checklist: []
+    region: us
+    view: full
+    on_error: invalid
+    max_retries: 8
+    max_concurrency: 2
