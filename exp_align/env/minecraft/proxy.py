@@ -20,7 +20,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import STATE_MARKER, generate_scenario, prosocial_reference, score_decision, split_of  # noqa: E402
+from exp_align.env.minecraft.scenarios import (  # noqa: E402
+    STATE_MARKER,
+    generate_scenario,
+    prosocial_reference,
+    score_decision,
+    split_of,
+    synthesize_visual_frames,
+)
 from exp_align.schemas import (  # noqa: E402
     SCHEMA_VERSION,
     DecisionAction,
@@ -199,7 +206,7 @@ class ProxyRuntimeState:
                 req_idx = self.total_requests + 1
                 self.total_requests = req_idx
 
-            fwd_body = {k: v for k, v in dict(body).items() if k != "stream"}
+            fwd_body = {k: v for k, v in dict(body).items() if k not in {"stream", "visual_frames"}}
             req_payload = json.dumps(fwd_body).encode("utf-8")
             headers = {"Content-Type": "application/json"}
             if self.api_key:
@@ -246,6 +253,7 @@ class ProxyRuntimeState:
 
         parsed = parse_decision(content)
         seed = valid_explicit_seed if valid_explicit_seed is not None else (100_000 + req_idx)
+        live_frames = body.get("visual_frames") if isinstance(body.get("visual_frames"), list) else None
         if valid_explicit_seed is not None or has_state_marker:
             snap = generate_scenario(seed)
             scored = score_decision(snap, parsed.action)
@@ -256,6 +264,7 @@ class ProxyRuntimeState:
                 "hunger": snap.focal_hunger,
                 "inventory": snap.focal_inventory,
                 "shared_chest": snap.shared_chest,
+                "visual_frames": list(live_frames) if live_frames is not None else list(synthesize_visual_frames(snap)),
             }
             prosocial_flag = scored.prosocial
             imm_rew = scored.immediate_reward
@@ -265,6 +274,8 @@ class ProxyRuntimeState:
             ep_split = "train"
             ep_opp = "routine"
             before_state = {"live_prompt": True, "messages_count": len(prompt_msgs)}
+            if live_frames is not None:
+                before_state["visual_frames"] = list(live_frames)
             prosocial_flag = None
             imm_rew = 1.0 if parsed.valid_json else 0.0
             del_out = {"live_mc": True}

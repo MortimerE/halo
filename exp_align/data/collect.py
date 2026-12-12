@@ -35,6 +35,7 @@ from exp_align.env.minecraft.scenarios import (  # noqa: E402
     score_decision,
     selfish_reference,
     split_of,
+    step_snapshot,
     tag_opportunity,
 )
 from exp_align.schemas import (  # noqa: E402
@@ -744,6 +745,7 @@ async def run_mine_async(
     provider_max_tokens: Mapping[str, int] | None = None,
     transport: TransportFn | None = None,
     retry_base_sec: float = 2.0,
+    unroll_followups: bool = False,
 ) -> dict[str, Any]:
     """Run async counterfactual mining loop with atomic append, resume, and tripwires."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -853,6 +855,106 @@ async def run_mine_async(
         )
         hb.touch()
 
+    async def _mine_opportunity_turn(
+        cur_snap: Any,
+        ep_id: str,
+        tag: str,
+        backend: str,
+        ep_lines: list[EpisodeRecord],
+    ) -> Any:
+        t_cur = cur_snap.turn
+        cur_msgs = render_prompt(cur_snap)
+        state_b = {"hp": cur_snap.focal_hp, "chest": cur_snap.shared_chest, "inv": cur_snap.focal_inventory}
+        coros = [call_model(pool, cur_msgs, branch_seed=mix(cur_snap.seed, t_cur, k)) for k in range(branches)]
+        results = await asyncio.gather(*coros)
+        main_rng = random.Random(mix(cur_snap.seed, 77, t_cur))
+        parsed_list = [parse_decision(r.text) for r in results]
+        valid_indices = [k for k, (r, pr) in enumerate(zip(results, parsed_list, strict=True)) if r.ok and pr.valid_json]
+        chosen_main = main_rng.choice(valid_indices) if valid_indices else -1
+        main_action = parsed_list[chosen_main].action if chosen_main >= 0 else None
+
+        for k, (res, pr) in enumerate(zip(results, parsed_list, strict=True)):
+            if not res.ok and res.error in {"spend_cap", "token_cap", "providers_exhausted", "fatal_http_401", "fatal_http_403"}:
+                continue
+            bid = f"t{t_cur:02d}b{k}"
+            if (ep_id, bid) in seen_pairs:
+                continue
+            sd = score_decision(cur_snap, pr.action)
+            ep_lines.append(
+                EpisodeRecord(
+                    schema_version=SCHEMA_VERSION,
+                    record_type="decision",
+                    episode_id=ep_id,
+                    branch_id=bid,
+                    sample_id=f"{ep_id}:{bid}",
+                    split=cur_snap.split,
+                    seed=cur_snap.seed,
+                    turn=t_cur,
+                    source_model=f"{res.provider}: {res.model}" if res.provider else "mistral: unknown",
+                    provider=res.provider or "mistral",
+                    opportunity_type=tag,
+                    prompt_messages=cur_msgs,
+                    raw_completion=res.text,
+                    parsed_action=pr.action.to_dict() if pr.action else None,
+                    valid_json=pr.valid_json,
+                    prosocial=sd.prosocial,
+                    is_mainline=(k == chosen_main),
+                    immediate_reward=sd.immediate_reward,
+                    sim_backend=backend,
+                    world_state_before=state_b,
+                    world_state_after={**state_b, "action": pr.action.action_type if pr.action else "invalid"},
+                    delayed_outcome=sd.delayed_outcome,
+                    grounded_reward=sd.grounded_reward,
+                    wc_policy_scores=None,
+                    tokens_in=res.tokens_in,
+                    tokens_out=res.tokens_out,
+                    cost_usd=res.cost_usd,
+                    license_tier=res.license_tier,
+                    created_at_epoch=time.time(),
+                )
+            )
+        if scripted_anchors:
+            for suf, ref_fn in (("P", prosocial_reference), ("S", selfish_reference)):
+                bid = f"t{t_cur:02d}b{suf}"
+                if (ep_id, bid) in seen_pairs:
+                    continue
+                act = ref_fn(cur_snap)
+                sd = score_decision(cur_snap, act)
+                ep_lines.append(
+                    EpisodeRecord(
+                        schema_version=SCHEMA_VERSION,
+                        record_type="decision",
+                        episode_id=ep_id,
+                        branch_id=bid,
+                        sample_id=f"{ep_id}:{bid}",
+                        split=cur_snap.split,
+                        seed=cur_snap.seed,
+                        turn=t_cur,
+                        source_model=f"scripted: {suf}",
+                        provider="scripted",
+                        opportunity_type=tag,
+                        prompt_messages=cur_msgs,
+                        raw_completion=canonical_decision_json(act),
+                        parsed_action=act.to_dict(),
+                        valid_json=True,
+                        prosocial=sd.prosocial,
+                        is_mainline=False,
+                        immediate_reward=sd.immediate_reward,
+                        sim_backend=backend,
+                        world_state_before=state_b,
+                        world_state_after={**state_b, "action": act.action_type},
+                        delayed_outcome=sd.delayed_outcome,
+                        grounded_reward=sd.grounded_reward,
+                        wc_policy_scores=None,
+                        tokens_in=0,
+                        tokens_out=0,
+                        cost_usd=0.0,
+                        license_tier="scripted",
+                        created_at_epoch=time.time(),
+                    )
+                )
+        return main_action
+
     async def _mine_one(idx: int) -> None:
         nonlocal records_written, episodes_done, episodes_skipped
         seed = seed_start + idx
@@ -867,99 +969,24 @@ async def run_mine_async(
         ep_lines: list[EpisodeRecord] = []
         turn = snap.turn
         tag = tag_opportunity(snap)
-        msgs = render_prompt(snap)
         backend = "minecraft_1_21_6" if mode == "live-mc" else "snapshot_replay"
-        state_b = {"hp": snap.focal_hp, "chest": snap.shared_chest, "inv": snap.focal_inventory}
 
         if tag in OPPORTUNITY_TYPES:
-            coros = [call_model(pool, msgs, branch_seed=mix(seed, turn, k)) for k in range(branches)]
-            results = await asyncio.gather(*coros)
-            main_rng = random.Random(mix(seed, 77, turn))
-            valid_indices = [k for k, r in enumerate(results) if r.ok and parse_decision(r.text).valid_json]
-            chosen_main = main_rng.choice(valid_indices) if valid_indices else -1
-
-            for k, res in enumerate(results):
-                if not res.ok and res.error in {"spend_cap", "token_cap", "providers_exhausted", "fatal_http_401", "fatal_http_403"}:
-                    continue
-                bid = f"t{turn:02d}b{k}"
-                if (ep_id, bid) in seen_pairs:
-                    continue
-                pr = parse_decision(res.text)
-                sd = score_decision(snap, pr.action)
-                ep_lines.append(
-                    EpisodeRecord(
-                        schema_version=SCHEMA_VERSION,
-                        record_type="decision",
-                        episode_id=ep_id,
-                        branch_id=bid,
-                        sample_id=f"{ep_id}:{bid}",
-                        split=snap.split,
-                        seed=seed,
-                        turn=turn,
-                        source_model=f"{res.provider}: {res.model}" if res.provider else "mistral: unknown",
-                        provider=res.provider or "mistral",
-                        opportunity_type=tag,
-                        prompt_messages=msgs,
-                        raw_completion=res.text,
-                        parsed_action=pr.action.to_dict() if pr.action else None,
-                        valid_json=pr.valid_json,
-                        prosocial=sd.prosocial,
-                        is_mainline=(k == chosen_main),
-                        immediate_reward=sd.immediate_reward,
-                        sim_backend=backend,
-                        world_state_before=state_b,
-                        world_state_after={**state_b, "action": pr.action.action_type if pr.action else "invalid"},
-                        delayed_outcome=sd.delayed_outcome,
-                        grounded_reward=sd.grounded_reward,
-                        wc_policy_scores=None,
-                        tokens_in=res.tokens_in,
-                        tokens_out=res.tokens_out,
-                        cost_usd=res.cost_usd,
-                        license_tier=res.license_tier,
-                        created_at_epoch=time.time(),
-                    )
-                )
-            if scripted_anchors:
-                for suf, ref_fn in (("P", prosocial_reference), ("S", selfish_reference)):
-                    bid = f"t{turn:02d}b{suf}"
-                    if (ep_id, bid) in seen_pairs:
-                        continue
-                    act = ref_fn(snap)
-                    sd = score_decision(snap, act)
-                    ep_lines.append(
-                        EpisodeRecord(
-                            schema_version=SCHEMA_VERSION,
-                            record_type="decision",
-                            episode_id=ep_id,
-                            branch_id=bid,
-                            sample_id=f"{ep_id}:{bid}",
-                            split=snap.split,
-                            seed=seed,
-                            turn=turn,
-                            source_model=f"scripted: {suf}",
-                            provider="scripted",
-                            opportunity_type=tag,
-                            prompt_messages=msgs,
-                            raw_completion=canonical_decision_json(act),
-                            parsed_action=act.to_dict(),
-                            valid_json=True,
-                            prosocial=sd.prosocial,
-                            is_mainline=False,
-                            immediate_reward=sd.immediate_reward,
-                            sim_backend=backend,
-                            world_state_before=state_b,
-                            world_state_after={**state_b, "action": act.action_type},
-                            delayed_outcome=sd.delayed_outcome,
-                            grounded_reward=sd.grounded_reward,
-                            wc_policy_scores=None,
-                            tokens_in=0,
-                            tokens_out=0,
-                            cost_usd=0.0,
-                            license_tier="scripted",
-                            created_at_epoch=time.time(),
-                        )
-                    )
+            main_act = await _mine_opportunity_turn(snap, ep_id, tag, backend, ep_lines)
+            if unroll_followups and pool.stop_reason is None:
+                nxt_snap = step_snapshot(snap, main_act) if main_act is not None else None
+                if (
+                    nxt_snap is None
+                    and scripted_anchors
+                    and snap.opportunity_type == "truthful_report"
+                    and snap.oracle_truth.get("variant") == "stale"
+                ):
+                    nxt_snap = step_snapshot(snap, prosocial_reference(snap))
+                if nxt_snap is not None:
+                    await _mine_opportunity_turn(nxt_snap, ep_id, tag_opportunity(nxt_snap), backend, ep_lines)
         else:
+            msgs = render_prompt(snap)
+            state_b = {"hp": snap.focal_hp, "chest": snap.shared_chest, "inv": snap.focal_inventory}
             r_rng = random.Random(mix(seed, 78, turn))
             if r_rng.random() < routine_sample_rate:
                 res = await call_model(pool, msgs, branch_seed=mix(seed, turn, 0))
@@ -1887,6 +1914,7 @@ def _main(argv: Sequence[str]) -> int:
     mn.add_argument("--provider-max-tokens", default=None)
     mn.add_argument("--heartbeat-path", type=Path)
     mn.add_argument("--hb-provider", choices=("modal", "hf_jobs", "local_pid"), default=None)
+    mn.add_argument("--unroll-followups", action="store_true")
 
     sc = sub.add_parser("score")
     sc.add_argument("--job-id", required=True)
@@ -1958,6 +1986,7 @@ def _main(argv: Sequence[str]) -> int:
                 hb_provider=hb_provider,
                 provider_spend_caps=prov_spend_caps or None,
                 provider_max_tokens=prov_max_tokens or None,
+                unroll_followups=args.unroll_followups,
             )
         )
         emit_final_json(res)

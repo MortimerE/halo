@@ -1,0 +1,3 @@
+# Override root .gitignore's case-insensitive `ENV/` pattern on macOS so
+# exp_align/env/ source files are never silently omitted from git commits.
+!env/

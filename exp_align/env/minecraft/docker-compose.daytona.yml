@@ -17,8 +17,12 @@ services:
       SIMULATION_DISTANCE: "4"
       ENABLE_AUTOPAUSE: "FALSE"
       SPAWN_PROTECTION: "0"
+      ENABLE_RCON: "TRUE"
+      RCON_PORT: "25575"
+      RCON_PASSWORD: "${MC_RCON_PASSWORD:-expalign-local}"
     ports:
       - "127.0.0.1:25565:25565"
+      - "127.0.0.1:25575:25575"
     healthcheck:
       test: ["CMD", "mc-health"]
       interval: 10s
@@ -75,6 +79,7 @@ services:
     network_mode: host
     volumes:
       - ./mindcraft_profiles:/opt/profiles:ro
+      - ./visual_sampler.js:/opt/exp_align/visual_sampler.js:ro
     environment:
       MINECRAFT_HOST: "127.0.0.1"
       MINECRAFT_PORT: "25565"

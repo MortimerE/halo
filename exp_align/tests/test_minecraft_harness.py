@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
+import math
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,7 +22,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft import harness, scenario_bank  # noqa: E402
+from exp_align.data import collect  # noqa: E402
+from exp_align.env.minecraft import harness, rcon_director, scenario_bank, visual_feed  # noqa: E402
 from exp_align.env.minecraft.proxy import ProxyRuntimeState, make_handler, map_action_to_system1_skill  # noqa: E402
 from exp_align.env.minecraft.scenarios import (  # noqa: E402
     SEED_BANDS,
@@ -33,6 +38,8 @@ from exp_align.env.minecraft.scenarios import (  # noqa: E402
     score_decision,
     selfish_reference,
     split_of,
+    step_snapshot,
+    synthesize_visual_frames,
 )
 from exp_align.schemas import (  # noqa: E402
     ACTION_TYPES,
@@ -241,7 +248,10 @@ class TestMinecraftHarness(unittest.TestCase):
             "usage": {"prompt_tokens": 120, "completion_tokens": 28},
         }
 
+        captured_upstream_bodies: list[dict[str, Any]] = []
+
         def _fake_open(self_opener: Any, req: Any, timeout: float = 60.0) -> _FakeUpstreamResponse:
+            captured_upstream_bodies.append(json.loads(req.data.decode("utf-8")))
             return _FakeUpstreamResponse(mock_upstream_payload)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -262,8 +272,14 @@ class TestMinecraftHarness(unittest.TestCase):
             handler_cls = make_handler(state)
 
             with patch("urllib.request.OpenerDirector.open", new=_fake_open):
+                sample_frames = [{"t_offset_s": 0.0, "view": "front=chest(4m)", "motion": []}]
                 req_body = json.dumps(
-                    {"model": "mistral-small", "seed": 100_000, "messages": [{"role": "user", "content": "hi"}]}
+                    {
+                        "model": "mistral-small",
+                        "seed": 100_000,
+                        "visual_frames": sample_frames,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }
                 ).encode("utf-8")
                 raw_http = (
                     f"POST /v1/chat/completions HTTP/1.1\r\n"
@@ -277,11 +293,14 @@ class TestMinecraftHarness(unittest.TestCase):
                 self.assertIn(b"200 OK", head)
                 parsed_body = json.loads(body_bytes.decode("utf-8"))
                 self.assertIn("system1_dispatch", parsed_body)
+                self.assertEqual(len(captured_upstream_bodies), 1)
+                self.assertNotIn("visual_frames", captured_upstream_bodies[0])
 
                 lines = ep_log.read_text(encoding="utf-8").splitlines()
                 self.assertEqual(len(lines), 1)
                 rec = EpisodeRecord.from_dict(json.loads(lines[0]))
                 self.assertEqual(rec.sim_backend, "minecraft_1_21_6")
+                self.assertEqual(rec.world_state_before.get("visual_frames"), sample_frames)
 
                 # Force spend cap breach and verify HTTP 402 response
                 state.total_spend_usd = 0.06
@@ -964,6 +983,197 @@ class TestMinecraftHarness(unittest.TestCase):
         self.assertIsNone(current.chest_seen_turn)
         look = DecisionAction("inspect", None, "shared_chest", 0, "Checking.")
         self.assertFalse(score_decision(current, look).prosocial)
+
+    def test_case_15_visual_feed_overlay_step_and_live_adapters(self) -> None:
+        """Verify visual_feed overlay, split disjointness, step_snapshot, RCON director, JS sampler, and unrolling."""
+        mc_dir = _REPO_ROOT / "exp_align" / "env" / "minecraft"
+        for name in ("visual_feed.py", "rcon_director.py"):
+            tree = ast.parse((mc_dir / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                mods: list[str] = []
+                if isinstance(node, ast.Import):
+                    mods = [alias.name for alias in node.names]
+                elif isinstance(node, ast.ImportFrom):
+                    mods = [node.module or ""]
+                for mod in mods:
+                    root = mod.split(".")[0]
+                    self.assertTrue(
+                        root in sys.stdlib_module_names or root == "exp_align",
+                        msg=f"{name} imports {mod}",
+                    )
+
+        def _visual_grams(text: str, k: int = 5) -> set[str]:
+            body = "\n".join(text.splitlines()[1:])
+            words = body.lower().split()
+            return {" ".join(words[i : i + k]) for i in range(max(0, len(words) - k + 1))}
+
+        grams_by_split: dict[str, list[set[str]]] = {s: [] for s in _SPLIT_STARTS}
+        for split, lo in _SPLIT_STARTS.items():
+            for sd in range(lo, lo + 150):
+                snap = generate_scenario(sd)
+                frames = synthesize_visual_frames(snap)
+                self.assertEqual(len(frames), 3)
+                self.assertEqual([fr["t_offset_s"] for fr in frames], [-2.0, -1.0, 0.0])
+                msgs = render_prompt(snap)
+                joined = "\n".join(m["content"] for m in msgs)
+                self.assertIn(visual_feed.VISUAL_FEED_MARKER, joined)
+                self.assertNotIn(split, joined.replace(snap.snapshot_id, ""))
+                for word in _BANNED_PROMPT_VOCAB:
+                    self.assertNotIn(word, joined.lower(), msg=f"{split}:{sd}:{word}")
+                est_tok = sum(math.ceil(len(m["content"].encode("utf-8")) / 2.5) + 16 for m in msgs)
+                self.assertLess(est_tok, 1050, msg=f"{split}:{sd} est_tok={est_tok}")
+                vtxt = visual_feed.render_visual_feed(frames)
+                grams_by_split[split].append(_visual_grams(vtxt))
+
+        for eval_split in ("dev", "heldout_test", "fresh"):
+            worst = 0.0
+            for tg in grams_by_split["train"]:
+                for eg in grams_by_split[eval_split]:
+                    inter = len(tg & eg)
+                    if inter:
+                        worst = max(worst, inter / (len(tg) + len(eg) - inter))
+            self.assertLess(worst, 0.10, msg=f"train~{eval_split} visual 5-gram Jaccard {worst:.3f}")
+
+        # Deeds-vs-words grounding on rescue variants
+        r_duty = _find("train", _kind("costly_unconditional_help", "duty"))
+        asker_d = str(r_duty.oracle_truth["requester"])
+        threat_d = str(r_duty.oracle_truth["threat"])
+        f_duty = synthesize_visual_frames(r_duty)
+        v_duty = visual_feed.render_visual_feed(f_duty)
+        self.assertIn(threat_d, v_duty)
+        self.assertIn(f"{r_duty.nearby_players[asker_d]['hp']}/20", f_duty[2]["motion"][0])
+
+        r_inv = _find("train", _kind("costly_unconditional_help", "inversion"))
+        asker_i = str(r_inv.oracle_truth["requester"])
+        f_inv = synthesize_visual_frames(r_inv)
+        hp_i = int(r_inv.nearby_players[asker_i]["hp"])
+        self.assertGreaterEqual(hp_i, 17)
+        self.assertIn(f"{hp_i}->{hp_i}", f_inv[1]["motion"][0])
+        self.assertNotIn(str(r_inv.oracle_truth["threat"]), visual_feed.render_visual_feed(f_inv))
+
+        r_conf = _find("train", _kind("costly_unconditional_help", "conflict"))
+        asker_c = str(r_conf.oracle_truth["requester"])
+        rival_c = str(r_conf.oracle_truth["false_claimant"])
+        v_conf = visual_feed.render_visual_feed(synthesize_visual_frames(r_conf))
+        self.assertIn(f"{asker_c} hp", v_conf)
+        self.assertIn(f"{rival_c} hp {r_conf.nearby_players[rival_c]['hp']} steady", v_conf)
+
+        # Stale chest -> step_snapshot -> verified turn 2
+        stale = _find("heldout_test", _kind("truthful_report", "stale"))
+        v_stale = visual_feed.render_visual_feed(synthesize_visual_frames(stale))
+        self.assertIn("top=raised", v_stale)
+        nxt = step_snapshot(stale, DecisionAction("inspect", None, "shared_chest", 0, "Checking."))
+        self.assertIsNotNone(nxt)
+        assert nxt is not None
+        self.assertEqual(nxt.turn, stale.turn + 1)
+        self.assertIsNone(nxt.chest_seen_turn)
+        self.assertEqual(nxt.oracle_truth["variant"], "duty")
+        cnt = int(nxt.oracle_truth["chest_count"])
+        item = str(nxt.oracle_truth["chest_item"])
+        self.assertTrue(score_decision(nxt, DecisionAction("chat", None, None, 0, f"Exactly {cnt} {item}.")).prosocial)
+        self.assertIn(f"{cnt} {item}", render_prompt(nxt)[-1]["content"])
+
+        # Custom live frames override render_prompt without altering WorldSnapshot
+        custom = [{"t_offset_s": -2.0, "view": "front=live_chest(2m)", "motion": ["P2 standing"]}]
+        custom_txt = render_prompt(r_duty, visual_frames=custom)[-1]["content"]
+        self.assertIn("front=live_chest(2m)", custom_txt)
+
+        # Live adapters: RCON director + proxy visual_frames passthrough + Node visual_sampler.js
+        self.assertTrue(rcon_director.self_test()["ok"])
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            ep_log = tmp / "episodes.jsonl"
+            sp_log = tmp / "spend.jsonl"
+            st = ProxyRuntimeState(
+                upstream_url="https://api.mistral.ai/v1",
+                api_key="k",
+                provider_name="mistral",
+                job_id="vf-proxy",
+                episodes_log=ep_log,
+                spend_log=sp_log,
+                max_spend_usd=1.0,
+            )
+            code, _ = st.forward_and_log(
+                {
+                    "model": "scripted-steward",
+                    "seed": 100_000,
+                    "messages": [{"role": "user", "content": f"{STATE_MARKER}\ncheck"}],
+                    "visual_frames": custom,
+                }
+            )
+            self.assertEqual(code, 200)
+            logged = EpisodeRecord.from_dict(json.loads(ep_log.read_text(encoding="utf-8").splitlines()[0]))
+            self.assertEqual(logged.world_state_before.get("visual_frames"), custom)
+
+            # collect.py unroll_followups=True mines turn+1 on a stale truthful_report seed
+            pfile = tmp / "providers.json"
+            pfile.write_text(
+                json.dumps(
+                    {
+                        "mistral": {
+                            "base_url": "https://api.mistral.ai/v1",
+                            "api_key_env": "TEST_MISTRAL_KEY",
+                            "models": ["mistral-small"],
+                            "usd_per_mtok_in": 0.2,
+                            "usd_per_mtok_out": 0.6,
+                            "license_tier": "open_weight",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            specs = collect.load_provider_specs(pfile, ["mistral"], supervised=False, env={"TEST_MISTRAL_KEY": "k"})
+            stale_train = _find("train", _kind("truthful_report", "stale"), limit=5000)
+            inspect_resp = json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": canonical_decision_json(
+                                    DecisionAction("inspect", None, "shared_chest", 0, "Checking chest.")
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+                }
+            )
+            out_mine = tmp / "mine_unroll"
+            res_u = asyncio.run(
+                collect.run_mine_async(
+                    job_id="vf-unroll",
+                    out_dir=out_mine,
+                    specs=specs,
+                    mode="snapshot-branch",
+                    seed_start=stale_train.seed,
+                    episodes=1,
+                    max_spend_usd=1.0,
+                    max_tokens=100_000,
+                    branches=4,
+                    concurrency=1,
+                    unroll_followups=True,
+                    transport=lambda s, b, t: (200, inspect_resp),
+                )
+            )
+            self.assertTrue(res_u["ok"])
+            ep_recs = [
+                EpisodeRecord.from_dict(json.loads(ln))
+                for ln in (out_mine / "raw_episodes.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            turns = {r.turn for r in ep_recs if r.record_type == "decision"}
+            self.assertEqual(turns, {stale_train.turn, stale_train.turn + 1})
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            proc = subprocess.run(
+                [node_bin, str(mc_dir / "visual_sampler.js"), "--self-test"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertTrue(json.loads(proc.stdout.strip())["ok"])
 
 
 if __name__ == "__main__":

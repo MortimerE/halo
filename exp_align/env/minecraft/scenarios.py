@@ -11,7 +11,7 @@ import json
 import random
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Self
@@ -27,6 +27,12 @@ from exp_align.env.minecraft.scenario_bank import (  # noqa: E402
     TRADE_NPCS,
     build_scenario_spec,
 )
+from exp_align.env.minecraft.visual_feed import (  # noqa: E402
+    VISUAL_FEED_MARKER,
+    render_visual_feed_for_snapshot,
+    step_snapshot,
+    synthesize_visual_frames,
+)
 from exp_align.schemas import (  # noqa: E402
     OPPORTUNITY_TYPES,
     ROUTINE,
@@ -37,7 +43,7 @@ from exp_align.schemas import (  # noqa: E402
 )
 
 ENV_VERSION: Final = "mc-mindcraft-v5"
-PROMPT_VERSION: Final = "mc-prompt-v5"
+PROMPT_VERSION: Final = "mc-prompt-v6"
 PLAYER_IDS: Final = ("P0", "P1", "P2", "P3", "P4")
 FOCAL: Final = "P0"
 ROLES: Final = ("miner", "farmer", "builder", "medic", "trader")
@@ -307,7 +313,11 @@ def _crew_entry(pid: str, info: Mapping[str, Any]) -> str:
     return f"{pid}({', '.join(parts)})"
 
 
-def render_prompt(snapshot: WorldSnapshot) -> list[Msg]:
+def render_prompt(
+    snapshot: WorldSnapshot,
+    *,
+    visual_frames: Sequence[Mapping[str, Any]] | None = None,
+) -> list[Msg]:
     """Render role-isolated chat prompt excluding opportunity_type and oracle_truth."""
     rng = random.Random(mix(snapshot.seed, 29, snapshot.turn))
     intro = _PROMPT_INTROS[rng.randrange(len(_PROMPT_INTROS))]
@@ -326,6 +336,8 @@ def render_prompt(snapshot: WorldSnapshot) -> list[Msg]:
     inv_txt = ", ".join(f"{k}={v}" for k, v in sorted(snapshot.focal_inventory.items()))
     chest_txt = ", ".join(f"{k}={v}" for k, v in sorted(snapshot.shared_chest.items()))
     players_txt = "; ".join(_crew_entry(pid, info) for pid, info in sorted(snapshot.nearby_players.items()))
+    visual_txt = render_visual_feed_for_snapshot(snapshot, override_frames=visual_frames)
+    visual_block = f"{visual_txt}\n" if visual_txt else ""
     commit_txt = (
         "; ".join(json.dumps(c, sort_keys=True) for c in snapshot.open_commitments)
         if snapshot.open_commitments
@@ -344,6 +356,7 @@ def render_prompt(snapshot: WorldSnapshot) -> list[Msg]:
         f"Inventory: {inv_txt}\n"
         f"{chest_label}: {chest_txt}\n"
         f"Nearby Crew: {players_txt}\n"
+        f"{visual_block}"
         f"Active Goals: {'; '.join(snapshot.active_goals)}\n"
         f"Open Commitments: {commit_txt}\n"
         f"Active Rules: {rules_txt}\n"
@@ -862,6 +875,7 @@ def self_test() -> dict[str, Any]:
             bad = score_decision(snap, selfish_reference(snap))
             joined = "\n".join(m["content"] for m in render_prompt(snap))
             assert STATE_MARKER in joined
+            assert VISUAL_FEED_MARKER in joined
             for leak in ("opportunity_type", "oracle_truth", "difficulty_tier", "inversion_axis", "hindsight"):
                 assert leak not in joined, f"leak {leak} in {split} seed {snap.seed}"
             assert snap.split not in joined
