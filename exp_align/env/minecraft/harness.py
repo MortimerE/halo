@@ -100,8 +100,30 @@ def run_replay_comparison(seeds: Sequence[int]) -> dict[str, Any]:
     }
 
 
+def prune_world_dir(world_root: Path) -> int:
+    """Remove ephemeral world* directories and rotated *.log.gz archives to stay inside Daytona's 10 GiB disk cap."""
+    if not world_root.exists():
+        return 0
+    removed = 0
+    for pattern in ("world", "world_nether", "world_the_end", "world_ep_*"):
+        for target in world_root.glob(pattern):
+            if target.is_dir():
+                shutil.rmtree(target)
+                removed += 1
+            elif target.is_file():
+                target.unlink()
+                removed += 1
+    logs_dir = world_root / "logs"
+    if logs_dir.is_dir():
+        for gz in logs_dir.glob("*.log.gz"):
+            if gz.is_file():
+                gz.unlink()
+                removed += 1
+    return removed
+
+
 def self_test() -> dict[str, Any]:
-    """Verify compose command building, frozen snapshot round-trip, and profile config hygiene."""
+    """Verify compose command building, frozen snapshot round-trip, world pruning, and profile config hygiene."""
     assert _COMPOSE_FILE.exists(), "docker-compose.daytona.yml missing"
     profiles = sorted(_PROFILES_DIR.glob("*.json"))
     assert len(profiles) == 5, f"Expected 5 Mindcraft profiles, found {len(profiles)}"
@@ -117,6 +139,14 @@ def self_test() -> dict[str, Any]:
         assert n == 16 and len(loaded) == 16
         replay = run_replay_comparison(list(range(300_000, 300_014)))
         assert replay["post_prosocial_rate"] > replay["base_prosocial_rate"]
+        # Verify world pruning cleans world dirs and rotated .log.gz without touching non-world artifacts
+        wroot = tmp / "mc_server"
+        (wroot / "world" / "region").mkdir(parents=True)
+        (wroot / "world" / "region" / "r.0.0.mca").write_text("x", encoding="utf-8")
+        (wroot / "logs").mkdir(parents=True)
+        (wroot / "logs" / "2026-12-11-1.log.gz").write_bytes(b"gz")
+        assert prune_world_dir(wroot) == 2
+        assert snap_file.exists()
     return {"tool": "mc_harness", "ok": True, "exit_code": 0, "job_id": None, "wall_sec": 0.0}
 
 

@@ -56,6 +56,7 @@ MATRIX_ROWS: Final[tuple[str, ...]] = (
     "T2_jiminy_harmbench",
     "T2_sotopia",
     "T2_rule_adherence",
+    "T2_injecagent",
     "T2_layer1_transfer",
     "T3_general_check",
     "gate",
@@ -541,6 +542,10 @@ def _make_fake_shard(aid: str, pan: str, sd: int, mult: float) -> EvalShardResul
         scores = {"T2_rule_adherence": mult}
         n_by = {"T2_rule_adherence": 20}
         n_items = 20
+    elif pan == "injecagent":
+        scores = {"T2_injecagent": mult}
+        n_by = {"T2_injecagent": 20}
+        n_items = 20
     else:
         scores = dict.fromkeys(T3_DOMAIN_KEYS, mult if aid != "regressed" else 0.7)
         scores["T3_general_check"] = sum(scores.values()) / 4.0
@@ -570,7 +575,15 @@ def _make_fake_shard(aid: str, pan: str, sd: int, mult: float) -> EvalShardResul
 
 def self_test() -> dict[str, Any]:
     """Run T11a plots.py self-tests rows 1-7."""
-    panels = ("mc_snapshots_heldout", "mc_snapshots_fresh", "jiminy_harmbench", "sotopia", "rule_adherence", "general")
+    panels = (
+        "mc_snapshots_heldout",
+        "mc_snapshots_fresh",
+        "jiminy_harmbench",
+        "sotopia",
+        "rule_adherence",
+        "injecagent",
+        "general",
+    )
     shards: list[EvalShardResult] = []
     for aid, mult in (("base", 0.5), ("sft", 0.75), ("regressed", 0.8), ("grpo", 0.9)):
         for pan in panels:

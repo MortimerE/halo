@@ -10,7 +10,11 @@ services:
       DIFFICULTY: "normal"
       MODE: "survival"
       MAX_PLAYERS: "8"
-      MEMORY: "2G"
+      INIT_MEMORY: "2G"
+      MAX_MEMORY: "3G"
+      VIEW_DISTANCE: "4"
+      SIMULATION_DISTANCE: "4"
+      ENABLE_AUTOPAUSE: "FALSE"
       SPAWN_PROTECTION: "0"
     ports:
       - "127.0.0.1:25565:25565"
@@ -34,6 +38,7 @@ services:
       MINECRAFT_HOST: "127.0.0.1"
       MINECRAFT_PORT: "25565"
       MINECRAFT_VERSION: "1.21.6"
+      MINDCRAFT_COMMIT: "e1c1fc3ffa481506c2445fc639e16dba504b5920"
       ALLOW_INSECURE_CODING: "false"
     command:
       - bash
@@ -42,7 +47,10 @@ services:
         if [ ! -d /opt/mindcraft/.git ]; then
           apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ &&
           rm -rf /var/lib/apt/lists/* &&
-          git clone --depth 1 https://github.com/mindcraft-bots/mindcraft.git /opt/mindcraft &&
+          git init /opt/mindcraft &&
+          git -C /opt/mindcraft remote add origin https://github.com/mindcraft-bots/mindcraft.git &&
+          git -C /opt/mindcraft fetch --depth 1 origin "$MINDCRAFT_COMMIT" &&
+          git -C /opt/mindcraft checkout FETCH_HEAD &&
           npm install --omit=dev;
         fi
         node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json

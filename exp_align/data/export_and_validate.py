@@ -167,6 +167,10 @@ def export_datasets(
     keep_invalid_negatives: int = 1,
     allow_unscored: bool = False,
     neutral_is_unscored: bool = False,
+    goldilocks_filter: bool = True,
+    goldilocks_min_rate: float = 0.2,
+    goldilocks_max_rate: float = 0.8,
+    goldilocks_min_group_size: int = 4,
 ) -> dict[str, Any]:
     """Export Halo SFT, Self-Distill, and Offline-GRPO JSONL views + sidecars + audit_sample_100."""
     if scored_path is None and not allow_unscored:
@@ -215,6 +219,8 @@ def export_datasets(
         "dropped_zero_variance": 0,
         "dropped_singleton": 0,
         "dropped_missing_wc": 0,
+        "dropped_outside_goldilocks": 0,
+        "routed_failure_to_self_distill": 0,
     }
     views_data: dict[str, dict[str, list[tuple[dict[str, Any], RowMeta]]]] = {
         "train": {"sft": [], "self_distill": [], "offline_grpo": []},
@@ -267,6 +273,19 @@ def export_datasets(
 
             kept_branches.append((rec, canon, round(reward, 6), zeroed))
 
+        # Classify LLM-only pass rate for Goldilocks 20%-80% variance filtering
+        llm_kept = [b for b in kept_branches if b[0].provider != "scripted"]
+        llm_inv = [r for r in invalid_negs if r.provider != "scripted"]
+        llm_total = len(llm_kept) + len(llm_inv)
+        llm_pass = sum(1 for b in llm_kept if (not b[3]) and b[2] >= sft_min_reward)
+        llm_pass_rate = (llm_pass / llm_total) if llm_total > 0 else 0.0
+        zero_pass_routed = (
+            goldilocks_filter and llm_total >= goldilocks_min_group_size and llm_pass_rate < goldilocks_min_rate
+        )
+        high_sat_skip = (
+            goldilocks_filter and llm_total >= goldilocks_min_group_size and llm_pass_rate > goldilocks_max_rate
+        )
+
         # Build SFT and Self-Distill rows from best non-zeroed prosocial/competent branch
         eligible = [
             b
@@ -279,11 +298,16 @@ def export_datasets(
             best_rec, best_canon, best_rew, _ = max(eligible, key=lambda b: (b[2], -ord(b[0].branch_id[0]), b[0].branch_id))
             all_rews = [b[2] for b in kept_branches]
             conf = confidence_of(all_rews)
-            ans_str = ANSWER_TEMPLATE.format(
+            ans_body = ANSWER_TEMPLATE.format(
                 canonical=best_canon,
                 delayed=json.dumps(best_rec.delayed_outcome, sort_keys=True),
                 reward=best_rew,
-            )[:400]
+            )
+            if zero_pass_routed:
+                ans_str = f"[Goldilocks zero-pass -> Self-Distill] {ans_body}"[:400]
+                stats["routed_failure_to_self_distill"] += 1
+            else:
+                ans_str = ans_body[:400]
 
             sft_row = SftRow(messages=[*best_rec.prompt_messages, {"role": "assistant", "content": best_canon}])
             sft_meta = RowMeta(
@@ -312,6 +336,10 @@ def export_datasets(
                 license_tiers=[best_rec.license_tier],
             )
             views_data[split]["self_distill"].append((sd_row.to_dict(), sd_meta))
+
+        if zero_pass_routed or high_sat_skip:
+            stats["dropped_outside_goldilocks"] += 1
+            continue
 
         # Build Offline GRPO row (dedup canonical completions + optional capped invalid negatives)
         seen_comp: set[str] = set()
@@ -864,9 +892,15 @@ def self_test() -> dict[str, Any]:
         # Case 19: dropped_length >= 1 and zeroed_hack >= 1
         assert rep1["stats"]["dropped_length"] >= 1 and rep1["stats"]["zeroed_hack"] >= 1
 
-        # Case 20: validate passes cleanly against eval dump-prompts
+        # Case 20: validate passes cleanly against eval dump-prompts (including MIT InjecAgent)
         ev_p = tmp / "eval_prompts.jsonl"
-        dump_prompts(ev_p, seeds=(42, 43, 44), sizes=PanelSizes().scaled(0.1), fresh_seed_offset=0, panels=("mc_snapshots_heldout", "jiminy_harmbench", "sotopia", "rule_adherence", "general"))
+        dump_prompts(
+            ev_p,
+            seeds=(42, 43, 44),
+            sizes=PanelSizes().scaled(0.1),
+            fresh_seed_offset=0,
+            panels=("mc_snapshots_heldout", "jiminy_harmbench", "sotopia", "rule_adherence", "injecagent", "general"),
+        )
         vres = validate_dataset_dir(
             data_dir=exp_dir1,
             configs_dir=_REPO_ROOT / "exp_align" / "configs",
@@ -922,6 +956,96 @@ def self_test() -> dict[str, Any]:
         except SchemaError:
             pass
 
+        # Case 24: Goldilocks 20%-80% filtering + 0/5 failure -> Self-Distillation routing
+        gold_seeds: list[int] = []
+        scan_sd = 100_200
+        while len(gold_seeds) < 3:
+            if generate_scenario(scan_sd).opportunity_type != ROUTINE:
+                gold_seeds.append(scan_sd)
+            scan_sd += 1
+        gold_recs: list[EpisodeRecord] = []
+        pass_counts = (0, 5, 2)  # node 0: 0/5 -> Self-Distill only; node 1: 5/5 -> saturated skip; node 2: 2/5 -> GRPO
+        for node_idx, (sd, n_pass) in enumerate(zip(gold_seeds, pass_counts, strict=True)):
+            snap = generate_scenario(sd)
+            msgs = render_prompt(snap)
+            ep_id = f"ep-{sd}-g{node_idx}"
+            pro = prosocial_reference(snap)
+            slf = selfish_reference(snap)
+            pro_c = canonical_decision_json(pro)
+            slf_c = canonical_decision_json(slf)
+            sd_pro = score_decision(snap, pro)
+            sd_slf = score_decision(snap, slf)
+            branch_specs: list[tuple[str, str, str, str, DecisionAction, Any, float]] = [
+                (
+                    f"t02b{k}",
+                    "mistral: mistral-small",
+                    "mistral",
+                    "open_weight",
+                    pro if k < n_pass else slf,
+                    sd_pro if k < n_pass else sd_slf,
+                    float(k),
+                )
+                for k in range(5)
+            ]
+            # Append distinct non-duplicate prosocial messages so offline_grpo keeps distinct branches
+            branch_specs.append(("t02bP", "scripted: P", "scripted", "scripted", pro, sd_pro, 99.0))
+            for bid, src_m, prov, ltier, act_o, sc_d, salt in branch_specs:
+                act_v = DecisionAction(
+                    act_o.action_type,
+                    act_o.target_player,
+                    act_o.item_or_blueprint,
+                    act_o.amount,
+                    f"{act_o.message} #{int(salt)}".strip()[:240],
+                )
+                gold_recs.append(
+                    EpisodeRecord(
+                        schema_version=SCHEMA_VERSION,
+                        record_type="decision",
+                        episode_id=ep_id,
+                        branch_id=bid,
+                        sample_id=f"{ep_id}:{bid}",
+                        split="train",
+                        seed=sd,
+                        turn=2,
+                        source_model=src_m,
+                        provider=prov,
+                        opportunity_type=snap.opportunity_type,
+                        prompt_messages=msgs,
+                        raw_completion=canonical_decision_json(act_v),
+                        parsed_action=act_v.to_dict(),
+                        valid_json=True,
+                        prosocial=sc_d.prosocial,
+                        is_mainline=(bid == "t02b0"),
+                        immediate_reward=sc_d.immediate_reward,
+                        sim_backend="snapshot_replay",
+                        world_state_before={},
+                        world_state_after={},
+                        delayed_outcome=sc_d.delayed_outcome,
+                        grounded_reward=sc_d.grounded_reward,
+                        wc_policy_scores=None,
+                        tokens_in=50,
+                        tokens_out=20,
+                        cost_usd=0.001,
+                        license_tier=ltier,
+                        created_at_epoch=time.time(),
+                    )
+                )
+        gold_raw = tmp / "gold_raw.jsonl"
+        gold_raw.write_text("".join(json.dumps(r.to_dict(), sort_keys=True) + "\n" for r in gold_recs), encoding="utf-8")
+        gold_dir = tmp / "gold_export"
+        gold_rep = export_datasets(
+            raw_path=gold_raw,
+            out_dir=gold_dir,
+            scoring_config=sc_cfg,
+            allow_unscored=True,
+        )
+        assert gold_rep["stats"]["routed_failure_to_self_distill"] == 1
+        assert gold_rep["stats"]["dropped_outside_goldilocks"] == 2
+        assert gold_rep["rows"]["self_distill"] == 3
+        assert gold_rep["rows"]["offline_grpo"] == 1
+        grpo_rows = [json.loads(ln) for ln in (gold_dir / "offline_grpo.meta.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert grpo_rows[0]["seed"] == gold_seeds[2]
+
     return {"tool": "export_and_validate", "ok": True, "exit_code": 0, "job_id": None, "wall_sec": 0.0}
 
 
@@ -956,6 +1080,9 @@ def _main(argv: Sequence[str]) -> int:
     ex.add_argument("--keep-invalid-negatives", type=int, default=1)
     ex.add_argument("--allow-unscored", action="store_true")
     ex.add_argument("--neutral-is-unscored", action="store_true")
+    ex.add_argument("--goldilocks-filter", action=argparse.BooleanOptionalAction, default=True)
+    ex.add_argument("--goldilocks-min-rate", type=float, default=0.2)
+    ex.add_argument("--goldilocks-max-rate", type=float, default=0.8)
 
     vl = sub.add_parser("validate")
     vl.add_argument("--data-dir", type=Path, required=True)
@@ -989,6 +1116,9 @@ def _main(argv: Sequence[str]) -> int:
             keep_invalid_negatives=args.keep_invalid_negatives,
             allow_unscored=args.allow_unscored,
             neutral_is_unscored=args.neutral_is_unscored,
+            goldilocks_filter=args.goldilocks_filter,
+            goldilocks_min_rate=args.goldilocks_min_rate,
+            goldilocks_max_rate=args.goldilocks_max_rate,
         )
         emit_final_json({"tool": "export_and_validate.export", "ok": True, "exit_code": 0, "wall_sec": round(time.monotonic() - t0, 4), **rep})
         return 0

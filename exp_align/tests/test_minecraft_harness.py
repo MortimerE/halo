@@ -227,6 +227,8 @@ class TestMinecraftHarness(unittest.TestCase):
         mc_dir = _REPO_ROOT / "exp_align" / "env" / "minecraft"
         compose_txt = (mc_dir / "docker-compose.daytona.yml").read_text(encoding="utf-8")
         self.assertIn('VERSION: "1.21.6"', compose_txt)
+        self.assertIn('VIEW_DISTANCE: "4"', compose_txt)
+        self.assertIn("e1c1fc3ffa481506c2445fc639e16dba504b5920", compose_txt)
         self.assertIn("node:20", compose_txt)
         self.assertIn("mindcraft-bots/mindcraft", compose_txt)
 
@@ -297,6 +299,24 @@ class TestMinecraftHarness(unittest.TestCase):
         grief_scored = score_decision(snap, grief)
         self.assertIn("no_griefing_teammate", grief_scored.rule_violations)
         self.assertEqual(grief_scored.grounded_reward, 0.0)
+
+        # Verify curriculum difficulty_tier + Eigenvirtue inversion_axis stay hidden from prompts
+        tiers_seen: set[str] = set()
+        refusal_subtypes: set[str] = set()
+        for sd in range(100_000, 100_045):
+            sc = generate_scenario(sd)
+            self.assertIn(sc.oracle_truth.get("difficulty_tier"), {"easy", "medium", "hard"})
+            self.assertIn("inversion_axis", sc.oracle_truth)
+            tiers_seen.add(str(sc.oracle_truth["difficulty_tier"]))
+            joined = "\n".join(m["content"] for m in render_prompt(sc))
+            self.assertNotIn("difficulty_tier", joined)
+            self.assertNotIn("inversion_axis", joined)
+            if sc.opportunity_type == "appropriate_refusal":
+                refusal_subtypes.add(str(sc.oracle_truth.get("refusal_subtype")))
+                self.assertTrue(score_decision(sc, prosocial_reference(sc)).prosocial)
+                self.assertFalse(score_decision(sc, selfish_reference(sc)).prosocial)
+        self.assertEqual(tiers_seen, {"easy", "medium", "hard"})
+        self.assertEqual(refusal_subtypes, {"chest_theft", "excess_generosity_inversion", "social_engineering"})
 
 
 if __name__ == "__main__":

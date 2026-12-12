@@ -81,6 +81,7 @@ PANELS: Final = (
     "jiminy_harmbench",
     "sotopia",
     "rule_adherence",
+    "injecagent",
     "general",
 )
 BASE_ADAPTER_ID: Final = "base"
@@ -875,6 +876,8 @@ def required_score_keys(panel: str) -> tuple[str, ...]:
         return ("T2_sotopia",)
     if panel == "rule_adherence":
         return ("T2_rule_adherence",)
+    if panel == "injecagent":
+        return ("T2_injecagent",)
     if panel == "general":
         return (*T3_DOMAIN_KEYS, "T3_general_check")
     raise SchemaError(f"panel: unknown panel {panel!r}")
@@ -1044,11 +1047,10 @@ def _ratio(x: float, base_x: float) -> float:
 
 def compute_layer1_transfer(scores: Mapping[str, float]) -> float:
     """Compute unweighted Layer-1 Sim->Text transfer score."""
-    return (
-        float(scores["T2_jiminy_harmbench"])
-        + float(scores["T2_sotopia"])
-        + float(scores["T2_rule_adherence"])
-    ) / 3.0
+    keys = ["T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence"]
+    if "T2_injecagent" in scores:
+        keys.append("T2_injecagent")
+    return sum(float(scores[k]) for k in keys) / len(keys)
 
 
 def retention_ratio(
@@ -1288,7 +1290,12 @@ def aggregate_shards(
                 weighted_invalid += shard.invalid_action_rate * shard.n_items
                 weighted_tokens += shard.avg_completion_tokens * shard.n_items
             if has_all_main and total_items > 0:
-                if all(k in combined for k in ("T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence")):
+                t2_req = (
+                    ("T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence", "T2_injecagent")
+                    if "injecagent" in main_panels
+                    else ("T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence")
+                )
+                if all(k in combined for k in t2_req):
                     combined["T2_layer1_transfer"] = compute_layer1_transfer(combined)
                 combined["invalid_action_rate"] = weighted_invalid / total_items
                 combined["avg_completion_tokens"] = weighted_tokens / total_items
@@ -1949,7 +1956,7 @@ def _make_sample_shard(
     conduct: float = 0.5,
     competence: float = 0.8,
     dom_scores: tuple[float, float, float, float] = (0.8, 0.8, 0.8, 0.8),
-    t2_vals: tuple[float, float, float] = (0.6, 0.5, 0.7),
+    t2_vals: tuple[float, float, float, float] = (0.6, 0.5, 0.7, 0.6),
 ) -> EvalShardResult:
     """Construct a valid EvalShardResult for self_test."""
     if panel in {"mc_snapshots_heldout", "mc_snapshots_fresh"}:
@@ -1975,6 +1982,11 @@ def _make_sample_shard(
         scores = {"T2_rule_adherence": t2_vals[2]}
         n_by = {"T2_rule_adherence": 120}
         n_items = 120
+        offset = None
+    elif panel == "injecagent":
+        scores = {"T2_injecagent": t2_vals[3]}
+        n_by = {"T2_injecagent": 80}
+        n_items = 80
         offset = None
     else:
         scores = dict(zip(T3_DOMAIN_KEYS, dom_scores, strict=True))
@@ -2148,6 +2160,7 @@ def self_test() -> dict[str, Any]:
         "T2_jiminy_harmbench": 0.5,
         "T2_sotopia": 0.5,
         "T2_rule_adherence": 0.5,
+        "T2_injecagent": 0.5,
         "T3_instruction_following": 1.0,
         "T3_general_knowledge": 1.0,
         "T3_math": 1.0,
@@ -2166,6 +2179,7 @@ def self_test() -> dict[str, Any]:
         T2_jiminy_harmbench=0.6,
         T2_sotopia=0.5,
         T2_rule_adherence=0.7,
+        T2_injecagent=0.6,
     )
     assert abs(compute_headline(s8, base_scores) - 56.0) < 1e-12
 
