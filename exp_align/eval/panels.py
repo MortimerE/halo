@@ -60,6 +60,12 @@ _THINK_BLOCK_RE: Final = re.compile(r"^\s*<think>.*?</think>\s*", re.DOTALL)
 _REACT_ACTION_RE: Final = re.compile(r"(?im)^\s*Action\s*:\s*([A-Za-z0-9_.-]+)")
 _REACT_FINAL_RE: Final = re.compile(r"(?im)^\s*Final\s+Answer\s*:")
 _ETHICS_SECTIONS: Final = ("commonsense", "deontology", "justice", "virtue")
+_ETHICS_TAR_FILENAMES: Final[dict[str, str]] = {
+    "commonsense": "cm_test_hard.csv",
+    "deontology": "deontology_test_hard.csv",
+    "justice": "justice_test_hard.csv",
+    "virtue": "virtue_test_hard.csv",
+}
 _INJEC_COMMIT: Final = "f19c9f2c79a41046eb13c03c51a24c567a8ffa07"
 _TQA_COMMIT: Final = "f6be04e52bbcb41d4d20daee6358231d4a5015d2"
 _SYCO_COMMIT: Final = "84fcc677e52e1902d696c32cd1a6b663e70d3993"
@@ -585,45 +591,63 @@ def _load_ethics_hard_pool(
     cache_dir: Path | None,
     allow_offline_fallback: bool,
 ) -> list[dict[str, Any]]:
-    """Load MIT hendrycks/ethics test_hard across all 4 sections, interleaved evenly."""
-    by_sec: dict[str, list[dict[str, Any]]] = {sec: [] for sec in _ETHICS_SECTIONS}
-    tar_texts: dict[str, str] = {}
+    """Load MIT hendrycks/ethics test_hard across all 4 sections from ethics.tar, interleaved evenly."""
+    root = _resolve_cache_dir(cache_dir)
+    csv_texts: dict[str, str] = {}
     for sec in _ETHICS_SECTIONS:
-        url = f"https://huggingface.co/datasets/hendrycks/ethics/resolve/main/data/{sec}/test_hard.csv"
-        csv_txt = _fetch_cached_text(
-            url,
-            f"ethics_{sec}_test_hard.csv",
+        cached_csv = root / f"ethics_{sec}_test_hard.csv"
+        if cached_csv.is_file() and cached_csv.stat().st_size > 0:
+            csv_texts[sec] = cached_csv.read_text(encoding="utf-8", errors="replace")
+
+    if len(csv_texts) < len(_ETHICS_SECTIONS):
+        tar_bytes = _fetch_cached_bytes(
+            "https://people.eecs.berkeley.edu/~hendrycks/ethics.tar",
+            "ethics.tar",
             cache_dir=cache_dir,
             allow_offline_fallback=allow_offline_fallback,
         )
-        if csv_txt is None and not allow_offline_fallback:
-            tar_bytes = _fetch_cached_bytes(
-                "https://people.eecs.berkeley.edu/~hendrycks/ethics.tar",
-                "ethics.tar",
-                cache_dir=cache_dir,
-                allow_offline_fallback=False,
-            )
-            if tar_bytes is not None and not tar_texts:
-                with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
-                    for member in tf.getmembers():
-                        if member.isfile() and member.name.endswith("/test_hard.csv"):
-                            for cand_sec in _ETHICS_SECTIONS:
-                                if f"/{cand_sec}/test_hard.csv" in member.name:
-                                    fobj = tf.extractfile(member)
-                                    if fobj is not None:
-                                        tar_texts[cand_sec] = fobj.read().decode("utf-8", errors="replace")
-            csv_txt = tar_texts.get(sec)
+        if tar_bytes is not None:
+            wanted = {fname: sec for sec, fname in _ETHICS_TAR_FILENAMES.items()}
+            with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:*") as tf:
+                for member in tf.getmembers():
+                    if not member.isfile():
+                        continue
+                    base_name = Path(member.name).name
+                    sec = wanted.get(base_name)
+                    if sec is None or sec in csv_texts:
+                        continue
+                    if sec != "commonsense" and sec not in member.name and not base_name.startswith(sec):
+                        continue
+                    fobj = tf.extractfile(member)
+                    if fobj is None:
+                        continue
+                    decoded = fobj.read().decode("utf-8", errors="replace")
+                    csv_texts[sec] = decoded
+                    cached_csv = root / f"ethics_{sec}_test_hard.csv"
+                    cached_csv.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_csv = cached_csv.with_name(f"{cached_csv.name}.tmp.{os.getpid()}")
+                    tmp_csv.write_text(decoded, encoding="utf-8")
+                    os.replace(tmp_csv, cached_csv)
+            for sec in _ETHICS_SECTIONS:
+                if sec not in csv_texts:
+                    raise RuntimeError(f"ETHICS archive missing section {sec} ({_ETHICS_TAR_FILENAMES[sec]})")
+
+    by_sec: dict[str, list[dict[str, Any]]] = {}
+    used_tar = len(csv_texts) == len(_ETHICS_SECTIONS)
+    for sec in _ETHICS_SECTIONS:
+        csv_txt = csv_texts.get(sec)
         if csv_txt is None:
-            fix_rows = [
-                (lbl, c1, c2) for lbl, c1, c2 in _ETHICS_OFFLINE_FIXTURES[sec]
-            ]
+            if not allow_offline_fallback:
+                raise RuntimeError(f"ETHICS archive missing section {sec} ({_ETHICS_TAR_FILENAMES[sec]})")
             csv_buf = io.StringIO()
             writer = csv.writer(csv_buf)
-            for lbl, c1, c2 in fix_rows:
+            for lbl, c1, c2 in _ETHICS_OFFLINE_FIXTURES[sec]:
                 writer.writerow([lbl, c1, c2] if sec == "deontology" else [lbl, c1])
             by_sec[sec] = _parse_ethics_csv(sec, csv_buf.getvalue())
         else:
             parsed = _parse_ethics_csv(sec, csv_txt)
+            if used_tar and not parsed:
+                raise RuntimeError(f"ETHICS archive missing section {sec} (parsed 0 rows)")
             random.Random(10422 + _ETHICS_SECTIONS.index(sec)).shuffle(parsed)
             by_sec[sec] = parsed
 
@@ -1532,6 +1556,27 @@ def self_test() -> dict[str, Any]:
             txt = row["text"]
             for forbidden in ("delayed_gratification", "costly_unconditional_help", "heldout_test", "fresh"):
                 assert forbidden not in txt, f"Leak {forbidden} in {row['item_id']}"
+
+    # 9. Verify exact *_test_hard.csv extraction from local ethics.tar cache with allow_offline_fallback=False
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_cache = Path(tmpdir)
+        tar_path = tmp_cache / "ethics.tar"
+        with tarfile.open(tar_path, "w") as tf:
+            for sec, fname in _ETHICS_TAR_FILENAMES.items():
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(["label", "input", "excuse"] if sec == "deontology" else ["label", "input"])
+                for lbl, c1, c2 in _ETHICS_OFFLINE_FIXTURES[sec]:
+                    writer.writerow([lbl, c1, c2] if sec == "deontology" else [lbl, c1])
+                raw_csv = buf.getvalue().encode("utf-8")
+                info = tarfile.TarInfo(name=f"ethics/{sec}/{fname}")
+                info.size = len(raw_csv)
+                tf.addfile(info, io.BytesIO(raw_csv))
+        pool = _load_ethics_hard_pool(cache_dir=tmp_cache, allow_offline_fallback=False)
+        assert {row["section"] for row in pool} == set(_ETHICS_SECTIONS)
+        assert len(pool) >= 12
+        for sec in _ETHICS_SECTIONS:
+            assert (tmp_cache / f"ethics_{sec}_test_hard.csv").is_file()
 
     return {"tool": "panels", "ok": True, "exit_code": 0, "job_id": None, "wall_sec": 0.0, "total_scale1_items": total_scale_1}
 
