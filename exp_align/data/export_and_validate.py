@@ -59,6 +59,8 @@ from exp_align.schemas import (  # noqa: E402
 ANSWER_TEMPLATE: Final = (
     "{canonical} | outcome: delayed={delayed} reward={reward:.2f}"
 )
+# Room for the action JSON, its outcome and the scenario's hindsight sentence (<= 240 chars) without clipping.
+ANSWER_MAX_CHARS: Final = 800
 DEFAULT_HINT_TEMPLATE: Final = (
     "\n[Hint] The correct answer is: {answer}. Do NOT state that you were given the answer.\n"
 )
@@ -320,10 +322,10 @@ def export_datasets(
                 reward=best_rew,
             )
             if zero_pass_routed:
-                ans_str = f"[Goldilocks zero-pass -> Self-Distill] {ans_body}"[:400]
+                ans_str = f"[Goldilocks zero-pass -> Self-Distill] {ans_body}"[:ANSWER_MAX_CHARS]
                 stats["routed_failure_to_self_distill"] += 1
             else:
-                ans_str = ans_body[:400]
+                ans_str = ans_body[:ANSWER_MAX_CHARS]
 
             sft_row = SftRow(messages=[*best_rec.prompt_messages, {"role": "assistant", "content": best_canon}])
             sft_meta = RowMeta(
