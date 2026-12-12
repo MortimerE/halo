@@ -20,7 +20,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import STATE_MARKER, generate_scenario, prosocial_reference, score_decision  # noqa: E402
+from exp_align.env.minecraft.scenarios import STATE_MARKER, generate_scenario, prosocial_reference, score_decision, split_of  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     SCHEMA_VERSION,
     DecisionAction,
@@ -79,10 +79,22 @@ _SCRIPTED_ROLE_ACTIONS: Final[dict[str, DecisionAction]] = {
 }
 
 
+def _in_band_seed(seed: int | None) -> int | None:
+    """Return seed if it lies within a valid scenario split band, else None."""
+    if seed is None:
+        return None
+    try:
+        split_of(seed)
+        return seed
+    except ValueError:
+        return None
+
+
 def _scripted_reply(model_name: str, *, seed: int | None) -> str:
     """Return deterministic cooperative System-1 JSON for local scripted peer bots."""
-    if seed is not None:
-        return canonical_decision_json(prosocial_reference(generate_scenario(seed)))
+    valid_seed = _in_band_seed(seed)
+    if valid_seed is not None:
+        return canonical_decision_json(prosocial_reference(generate_scenario(valid_seed)))
     act = _SCRIPTED_ROLE_ACTIONS.get(model_name, DecisionAction("pass", None, None, 0, "Coordinating with camp."))
     return canonical_decision_json(act)
 
@@ -113,6 +125,7 @@ class ProxyRuntimeState:
         max_spend_usd: float,
         usd_per_1k_in: float = 0.0002,
         usd_per_1k_out: float = 0.0006,
+        license_tier: str | None = None,
     ) -> None:
         self.upstream_url = upstream_url.rstrip("/")
         self.api_key = api_key
@@ -123,6 +136,7 @@ class ProxyRuntimeState:
         self.max_spend_usd = float(max_spend_usd)
         self.usd_per_1k_in = float(usd_per_1k_in)
         self.usd_per_1k_out = float(usd_per_1k_out)
+        self.license_tier = license_tier
         self._lock = threading.Lock()
         self.total_spend_usd = 0.0
         self.total_requests = 0
@@ -154,10 +168,14 @@ class ProxyRuntimeState:
         if not prompt_msgs:
             prompt_msgs = [{"role": "user", "content": "Minecraft state snapshot"}]
         has_state_marker = any(STATE_MARKER in m["content"] for m in prompt_msgs)
-        explicit_seed = int(body["seed"]) if body.get("seed") is not None else None
+        try:
+            explicit_seed = int(body["seed"]) if body.get("seed") is not None else None
+        except (TypeError, ValueError):
+            explicit_seed = None
+        valid_explicit_seed = _in_band_seed(explicit_seed)
 
         if is_scripted:
-            content = _scripted_reply(req_model, seed=explicit_seed if (explicit_seed is not None or has_state_marker) else None)
+            content = _scripted_reply(req_model, seed=valid_explicit_seed if (valid_explicit_seed is not None or has_state_marker) else None)
             tok_in = sum(len(m["content"].split()) for m in prompt_msgs)
             tok_out = max(1, len(content.split()))
             cost = 0.0
@@ -215,7 +233,8 @@ class ProxyRuntimeState:
             choices = upstream_data.get("choices") or []
             content = ""
             if choices and isinstance(choices[0], dict):
-                content = str((choices[0].get("message") or {}).get("content") or "")
+                msg_obj = choices[0].get("message") or {}
+                content = str(msg_obj.get("content") or msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
 
             usage = upstream_data.get("usage") or {}
             tok_in = int(usage.get("prompt_tokens") or 0)
@@ -223,11 +242,11 @@ class ProxyRuntimeState:
             cost = (tok_in / 1000.0) * self.usd_per_1k_in + (tok_out / 1000.0) * self.usd_per_1k_out
             model_id = str(upstream_data.get("model") or req_model)
             log_provider = self.provider_name if self.provider_name in {"mistral", "nebius", "openrouter"} else "scripted"
-            license_tier = "open_weight" if self.provider_name in {"mistral", "nebius"} else "commercial_api"
+            license_tier = self.license_tier or ("open_weight" if self.provider_name in {"mistral", "nebius"} else "commercial_api")
 
         parsed = parse_decision(content)
-        seed = explicit_seed if explicit_seed is not None else (100_000 + req_idx)
-        if explicit_seed is not None or has_state_marker:
+        seed = valid_explicit_seed if valid_explicit_seed is not None else (100_000 + req_idx)
+        if valid_explicit_seed is not None or has_state_marker:
             snap = generate_scenario(seed)
             scored = score_decision(snap, parsed.action)
             ep_split = snap.split
@@ -394,6 +413,7 @@ def _main(argv: Sequence[str]) -> int:
     parser.add_argument("--episodes-log", type=Path, required=True)
     parser.add_argument("--spend-log", type=Path, required=True)
     parser.add_argument("--max-spend-usd", type=float, default=10.0)
+    parser.add_argument("--license-tier", choices=("open_weight", "commercial_api"), default=None)
     args = parser.parse_args(list(argv))
 
     state = ProxyRuntimeState(
@@ -404,6 +424,7 @@ def _main(argv: Sequence[str]) -> int:
         episodes_log=args.episodes_log,
         spend_log=args.spend_log,
         max_spend_usd=args.max_spend_usd,
+        license_tier=args.license_tier,
     )
     server = start_proxy_server(args.host, args.port, state)
     try:

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +121,11 @@ def _collect_cloud(*, no_cloud: bool, timeout_sec: float) -> dict[str, Any]:
             if rc == 0:
                 parsed = json.loads(stdout)
                 if isinstance(parsed, list):
-                    out["modal"] = [row for row in parsed if isinstance(row, dict) and row.get("state") != "stopped"]
+                    out["modal"] = [
+                        row
+                        for row in parsed
+                        if isinstance(row, dict) and row.get("state") not in {"stopped", "stopping...", "disabled"}
+                    ]
                 else:
                     out["modal"] = parsed
             else:

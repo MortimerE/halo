@@ -720,7 +720,11 @@ def supervise(
                 *(f"--{o}" for o in spec.overrides),
             ]
         elif spec.kind == "script":
-            cmd = [*spec.child_argv, "--job-id", spec.job_id, "--heartbeat-path", str(paths.heartbeat)]
+            cmd = list(spec.child_argv)
+            if "--job-id" not in cmd:
+                cmd.extend(["--job-id", spec.job_id])
+            if "--heartbeat-path" not in cmd:
+                cmd.extend(["--heartbeat-path", str(paths.heartbeat)])
         else:
             cmd = list(spec.child_argv)
 
@@ -993,14 +997,15 @@ def build_hf_jobs_command(
     secrets: Sequence[str] = (),
     scheduling_timeout: str = "30m",
     detach: bool = True,
+    cpu: int | None = None,
     dry_run: bool = False,
 ) -> list[str]:
     """Assemble verified `hf jobs run` command line."""
     _ = dry_run  # dry-run is handled by launch_gpu CLI rather than emitting `hf jobs run --dry-run`
-    if spec.kind == "prewarm" and spec.gpu is None:
-        flavor = "cpu-upgrade"
-    elif spec.gpu is not None:
+    if spec.gpu is not None:
         flavor = normalize_gpu(spec.gpu, provider="hf_jobs") or "h200"
+    elif cpu is not None and cpu < 4:
+        flavor = "cpu-basic"
     else:
         flavor = "cpu-upgrade"
 
@@ -1087,6 +1092,8 @@ if modal is not None:  # pragma: no cover - active only inside Modal environment
         configured = img.env(
             {
                 "PYTHONPATH": "/workspace",
+                "HALO_IN_CONTAINER": "1",
+                "CUDA_DEVICE_MAX_CONNECTIONS": "1",
                 "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
                 "HF_HOME": "/outputs/hf",
                 "HF_DATASETS_CACHE": "/outputs/hf/datasets",
@@ -1159,6 +1166,7 @@ if modal is not None:  # pragma: no cover - active only inside Modal environment
 
     @modal_app.function(
         image=_IMAGE_CPU,
+        cpu=float(os.environ.get("EXP_ALIGN_MODAL_CPU", "2")),
         volumes={"/outputs": volume},
         secrets=_MODAL_SECRETS,
         timeout=max(_MODAL_TIMEOUT_SEC, 6 * 3600),
@@ -1424,6 +1432,7 @@ def _execute_cloud_launch(
     hf_secrets: Sequence[str] = (),
     scheduling_timeout: str = "30m",
     detach: bool = True,
+    cpu: int | None = None,
     dry_run: bool = False,
 ) -> int:
     """Build and optionally execute a Modal or HF Jobs cloud launch command."""
@@ -1435,6 +1444,7 @@ def _execute_cloud_launch(
             secrets=hf_secrets,
             scheduling_timeout=scheduling_timeout,
             detach=detach,
+            cpu=cpu,
             dry_run=dry_run,
         )
         launch_env = dict(os.environ)
@@ -1459,6 +1469,8 @@ def _execute_cloud_launch(
             "EXP_ALIGN_MODAL_TIMEOUT_SEC": str(max(600, int(spec.timeout_min) * 60 + 300)),
             "EXP_ALIGN_MODAL_SECRETS": sec_str,
         }
+        if cpu is not None and spec.gpu is None:
+            env_meta["EXP_ALIGN_MODAL_CPU"] = str(max(1, int(cpu)))
         launch_env = {**os.environ, **env_meta}
 
     if dry_run:
@@ -1559,6 +1571,7 @@ def _main(argv: Sequence[str]) -> int:
     prw.add_argument("--job-id", default=f"prewarm-{time.strftime('%Y%m%d-%H%M')}")
     prw.add_argument("--preset", default="qwen3-4b")
     prw.add_argument("--modal-secret", action="append", default=[])
+    prw.add_argument("--hf-secret", action="append", default=[])
     prw.add_argument("--scheduling-timeout", default="30m")
     prw.add_argument("--no-detach", action="store_true")
     prw.add_argument("--volume", default="halo-runs")
@@ -1579,6 +1592,7 @@ def _main(argv: Sequence[str]) -> int:
     prb.add_argument("--usd-per-hour", type=float)
     prb.add_argument("--max-spend-usd", type=float)
     prb.add_argument("--modal-secret", action="append", default=[])
+    prb.add_argument("--hf-secret", action="append", default=[])
     prb.add_argument("--scheduling-timeout", default="30m")
     prb.add_argument("--no-detach", action="store_true")
     prb.add_argument("--volume", default="halo-runs")
@@ -1618,6 +1632,7 @@ def _main(argv: Sequence[str]) -> int:
     tr.add_argument("--usd-per-hour", type=float)
     tr.add_argument("--max-spend-usd", type=float)
     tr.add_argument("--modal-secret", action="append", default=[])
+    tr.add_argument("--hf-secret", action="append", default=[])
     tr.add_argument("--scheduling-timeout", default="30m")
     tr.add_argument("--no-detach", action="store_true")
     tr.add_argument("--volume", default="halo-runs")
@@ -1727,6 +1742,7 @@ def _main(argv: Sequence[str]) -> int:
             volume=args.volume,
             bucket=args.bucket,
             modal_secrets=args.modal_secret,
+            hf_secrets=args.hf_secret,
             scheduling_timeout=args.scheduling_timeout,
             detach=not args.no_detach,
             dry_run=args.dry_run,
@@ -1776,6 +1792,7 @@ def _main(argv: Sequence[str]) -> int:
             hf_secrets=args.hf_secret,
             scheduling_timeout=args.scheduling_timeout,
             detach=not args.no_detach,
+            cpu=args.cpu,
             dry_run=args.dry_run,
         )
 
@@ -1808,6 +1825,7 @@ def _main(argv: Sequence[str]) -> int:
             volume=args.volume,
             bucket=args.bucket,
             modal_secrets=args.modal_secret,
+            hf_secrets=args.hf_secret,
             scheduling_timeout=args.scheduling_timeout,
             detach=not args.no_detach,
             dry_run=args.dry_run,
@@ -1857,6 +1875,7 @@ def _main(argv: Sequence[str]) -> int:
         volume=args.volume,
         bucket=args.bucket,
         modal_secrets=args.modal_secret,
+        hf_secrets=args.hf_secret,
         scheduling_timeout=args.scheduling_timeout,
         detach=not args.no_detach,
         dry_run=args.dry_run,

@@ -1751,11 +1751,45 @@ def self_test() -> dict[str, Any]:
         )
         assert loud_res["exit_code"] == 0 and loud_res["shards_done"] == 3
 
-        assert any(
-            json.loads(ln).get("license_tier") == "commercial_api"
-            for ln in (out1 / "raw_episodes.jsonl").read_text(encoding="utf-8").splitlines()
-            if ln.strip() and json.loads(ln).get("provider") == "openrouter"
+        comm_spec = ProviderSpec(
+            name="openrouter",
+            base_url="https://openrouter.ai/api/v1",
+            api_key_env="TEST_OR_KEY",
+            api_key="k2",
+            models=("anthropic/claude-sonnet-4",),
+            usd_per_mtok_in=3.0,
+            usd_per_mtok_out=15.0,
+            license_tier="commercial_api",
         )
+        out_comm = tmp / "mine_comm"
+        r_comm = asyncio.run(
+            run_mine_async(
+                job_id="t5-mine-comm",
+                out_dir=out_comm,
+                specs=[comm_spec],
+                mode="snapshot-branch",
+                seed_start=100_000,
+                episodes=1,
+                max_spend_usd=5.0,
+                max_tokens=100_000,
+                branches=2,
+                concurrency=1,
+                transport=lambda s, b, t: (200, valid_resp),
+            )
+        )
+        assert r_comm["ok"] is True
+        raw_comm_rows = [
+            json.loads(ln)
+            for ln in (out_comm / "raw_episodes.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and json.loads(ln).get("provider") == "openrouter"
+        ]
+        assert raw_comm_rows and all(r["license_tier"] == "commercial_api" for r in raw_comm_rows)
+        raw_or_open_rows = [
+            json.loads(ln)
+            for ln in (out2 / "raw_episodes.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and json.loads(ln).get("provider") == "openrouter"
+        ]
+        assert raw_or_open_rows and all(r["license_tier"] == "open_weight" for r in raw_or_open_rows)
         raw_neb_rows = [
             json.loads(ln)
             for ln in (out_neb_usd / "raw_episodes.jsonl").read_text(encoding="utf-8").splitlines()

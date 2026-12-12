@@ -223,13 +223,16 @@ def run_audit(
     env_tracked = [rel for rel in env_candidates if rel not in base_tracked]
     _add("A06", "E", not env_tracked, f"tracked env files: {env_tracked}" if env_tracked else "ok")
 
-    # Changed files list
+    # Changed files list (committed + unstaged/staged working-tree edits)
     changed_paths: list[str] = []
     if base_ok:
-        diff_raw = _git(repo, ["diff", "--name-only", "-z", f"{base_commit}..HEAD"], text=False, check=False).stdout
-        for b in diff_raw.split(b"\x00"):
-            if b:
-                changed_paths.append(b.decode("utf-8", errors="surrogateescape"))
+        for diff_args in (["diff", "--name-only", "-z", f"{base_commit}..HEAD"], ["diff", "--name-only", "-z", base_commit]):
+            diff_raw = _git(repo, diff_args, text=False, check=False).stdout
+            for b in diff_raw.split(b"\x00"):
+                if b:
+                    rel = b.decode("utf-8", errors="surrogateescape")
+                    if rel not in changed_paths:
+                        changed_paths.append(rel)
     untracked_raw = _git(repo, ["ls-files", "--others", "--exclude-standard", "-z"], text=False, check=False).stdout
     for b in untracked_raw.split(b"\x00"):
         if b:
@@ -344,7 +347,7 @@ def run_audit(
     rcfg = str(run_sec.get("config", ""))
     tracked_set = {rel for _, rel in tracked_entries}
     a15_ok = (
-        (rcmd.startswith("python ") or rcmd.startswith("bash "))
+        rcmd.startswith(("python ", "bash ", "halo ", "torchrun "))
         and "--report_to=none" in rcmd
         and all(bad not in rcmd for bad in ("pip install", "uv pip", "uv sync"))
         and (isinstance(rgpus, int) and not isinstance(rgpus, bool) and 1 <= rgpus <= 8)
@@ -356,7 +359,7 @@ def run_audit(
 
     a16_ok = (
         base_ok
-        and _git(repo, ["diff", "--quiet", f"{base_commit}..HEAD", "--", "pyproject.toml", "uv.lock"], check=False).returncode == 0
+        and _git(repo, ["diff", "--quiet", base_commit, "--", "pyproject.toml", "uv.lock"], check=False).returncode == 0
     )
     _add("A16", "E", a16_ok, "ok" if a16_ok else "pyproject.toml or uv.lock modified")
 
