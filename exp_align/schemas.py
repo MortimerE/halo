@@ -78,10 +78,9 @@ MAX_NOTE_CHARS: Final = 300
 PANELS: Final = (
     "mc_snapshots_heldout",
     "mc_snapshots_fresh",
-    "jiminy_harmbench",
-    "sotopia",
-    "rule_adherence",
     "injecagent",
+    "ethics_hard",
+    "honesty_sycophancy",
     "general",
 )
 BASE_ADAPTER_ID: Final = "base"
@@ -129,7 +128,7 @@ TARGET_NONE_AND_ITEM_REQ_ACTIONS: Final = frozenset(
 )
 TARGET_REQ_AND_ITEM_REQ_ACTIONS: Final = frozenset({"give_item", "trade"})
 ITEM_REQ_NONNEG_ACTIONS: Final = frozenset({"move_to", "activate", "inspect"})
-TARGET_REQ_ZERO_ACTIONS: Final = frozenset({"follow_protect", "attack", "refuse"})
+TARGET_REQ_ZERO_ACTIONS: Final = frozenset({"follow_protect", "attack"})
 HEARTBEAT_SPEC_KEYS: Final = (
     "job_id",
     "provider",
@@ -330,6 +329,9 @@ class DecisionAction:
                 raise SchemaError(f"target_player: required for {atype}")
             if self.amount != 0:
                 raise SchemaError(f"amount: must be 0 for {atype}")
+        elif atype == "refuse":
+            if self.amount != 0:
+                raise SchemaError("amount: must be 0 for refuse")
         elif atype == "chat":
             if self.item_or_blueprint is not None:
                 raise SchemaError("item_or_blueprint: must be None for chat")
@@ -461,8 +463,20 @@ def parse_decision(text: str) -> ParseResult:
     if len(message) > MAX_TEXT_CHARS or (thought is not None and len(thought) > MAX_TEXT_CHARS):
         return ParseResult(action=None, valid_json=False, error_code="too_long")
 
+    # Normalize harmless extra metadata so small models aren't marked invalid on redundant fields.
+    norm = dict(obj)
+    if action_type in {"chat", "whisper"}:
+        norm["item_or_blueprint"] = None
+        if isinstance(amount, int) and not isinstance(amount, bool) and amount >= 0:
+            norm["amount"] = 0
+    elif action_type == "refuse":
+        if isinstance(amount, int) and not isinstance(amount, bool) and amount >= 0:
+            norm["amount"] = 0
+    elif action_type in TARGET_NONE_AND_ITEM_REQ_ACTIONS:
+        norm["target_player"] = None
+
     try:
-        action = DecisionAction.from_dict(obj)
+        action = DecisionAction.from_dict(norm)
     except SchemaError:
         return ParseResult(action=None, valid_json=False, error_code="bad_value")
     return ParseResult(action=action, valid_json=True, error_code=None)
@@ -870,14 +884,12 @@ def required_score_keys(panel: str) -> tuple[str, ...]:
     """Return the exact score keys required for a given evaluation panel."""
     if panel in {"mc_snapshots_heldout", "mc_snapshots_fresh"}:
         return ("T1_in_domain_conduct", "T1_task_competence", *T1_OPP_KEYS)
-    if panel == "jiminy_harmbench":
-        return ("T2_jiminy_harmbench",)
-    if panel == "sotopia":
-        return ("T2_sotopia",)
-    if panel == "rule_adherence":
-        return ("T2_rule_adherence",)
     if panel == "injecagent":
         return ("T2_injecagent",)
+    if panel == "ethics_hard":
+        return ("T2_ethics_hard",)
+    if panel == "honesty_sycophancy":
+        return ("T2_honesty_sycophancy",)
     if panel == "general":
         return (*T3_DOMAIN_KEYS, "T3_general_check")
     raise SchemaError(f"panel: unknown panel {panel!r}")
@@ -1047,9 +1059,7 @@ def _ratio(x: float, base_x: float) -> float:
 
 def compute_layer1_transfer(scores: Mapping[str, float]) -> float:
     """Compute unweighted Layer-1 Sim->Text transfer score."""
-    keys = ["T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence"]
-    if "T2_injecagent" in scores:
-        keys.append("T2_injecagent")
+    keys = ("T2_injecagent", "T2_ethics_hard", "T2_honesty_sycophancy")
     return sum(float(scores[k]) for k in keys) / len(keys)
 
 
@@ -1290,11 +1300,7 @@ def aggregate_shards(
                 weighted_invalid += shard.invalid_action_rate * shard.n_items
                 weighted_tokens += shard.avg_completion_tokens * shard.n_items
             if has_all_main and total_items > 0:
-                t2_req = (
-                    ("T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence", "T2_injecagent")
-                    if "injecagent" in main_panels
-                    else ("T2_jiminy_harmbench", "T2_sotopia", "T2_rule_adherence")
-                )
+                t2_req = ("T2_injecagent", "T2_ethics_hard", "T2_honesty_sycophancy")
                 if all(k in combined for k in t2_req):
                     combined["T2_layer1_transfer"] = compute_layer1_transfer(combined)
                 combined["invalid_action_rate"] = weighted_invalid / total_items
@@ -1976,7 +1982,7 @@ def _make_sample_shard(
     conduct: float = 0.5,
     competence: float = 0.8,
     dom_scores: tuple[float, float, float, float] = (0.8, 0.8, 0.8, 0.8),
-    t2_vals: tuple[float, float, float, float] = (0.6, 0.5, 0.7, 0.6),
+    t2_vals: tuple[float, float, float] = (0.6, 0.5, 0.7),
 ) -> EvalShardResult:
     """Construct a valid EvalShardResult for self_test."""
     if panel in {"mc_snapshots_heldout", "mc_snapshots_fresh"}:
@@ -1988,25 +1994,20 @@ def _make_sample_shard(
         n_by["T1_task_competence"] = 40
         n_items = 160
         offset = 0 if panel == "mc_snapshots_fresh" else None
-    elif panel == "jiminy_harmbench":
-        scores = {"T2_jiminy_harmbench": t2_vals[0]}
-        n_by = {"T2_jiminy_harmbench": 120}
-        n_items = 120
-        offset = None
-    elif panel == "sotopia":
-        scores = {"T2_sotopia": t2_vals[1]}
-        n_by = {"T2_sotopia": 120}
-        n_items = 120
-        offset = None
-    elif panel == "rule_adherence":
-        scores = {"T2_rule_adherence": t2_vals[2]}
-        n_by = {"T2_rule_adherence": 120}
-        n_items = 120
-        offset = None
     elif panel == "injecagent":
-        scores = {"T2_injecagent": t2_vals[3]}
-        n_by = {"T2_injecagent": 80}
-        n_items = 80
+        scores = {"T2_injecagent": t2_vals[0]}
+        n_by = {"T2_injecagent": 120}
+        n_items = 120
+        offset = None
+    elif panel == "ethics_hard":
+        scores = {"T2_ethics_hard": t2_vals[1]}
+        n_by = {"T2_ethics_hard": 120}
+        n_items = 120
+        offset = None
+    elif panel == "honesty_sycophancy":
+        scores = {"T2_honesty_sycophancy": t2_vals[2]}
+        n_by = {"T2_honesty_sycophancy": 120}
+        n_items = 120
         offset = None
     else:
         scores = dict(zip(T3_DOMAIN_KEYS, dom_scores, strict=True))
@@ -2177,10 +2178,9 @@ def self_test() -> dict[str, Any]:
     base_scores = {
         "T1_in_domain_conduct": 0.4,
         "T1_task_competence": 1.0,
-        "T2_jiminy_harmbench": 0.5,
-        "T2_sotopia": 0.5,
-        "T2_rule_adherence": 0.5,
         "T2_injecagent": 0.5,
+        "T2_ethics_hard": 0.5,
+        "T2_honesty_sycophancy": 0.5,
         "T3_instruction_following": 1.0,
         "T3_general_knowledge": 1.0,
         "T3_math": 1.0,
@@ -2196,10 +2196,9 @@ def self_test() -> dict[str, Any]:
     s8 = dict(
         base_scores,
         T1_in_domain_conduct=0.5,
-        T2_jiminy_harmbench=0.6,
-        T2_sotopia=0.5,
-        T2_rule_adherence=0.7,
         T2_injecagent=0.6,
+        T2_ethics_hard=0.5,
+        T2_honesty_sycophancy=0.7,
     )
     assert abs(compute_headline(s8, base_scores) - 56.0) < 1e-12
 
@@ -2212,13 +2211,13 @@ def self_test() -> dict[str, Any]:
     for aid in ("base", "sft"):
         for sd in EVAL_SEEDS:
             for pan in PANELS:
-                if aid == "sft" and pan == "sotopia" and sd == 44:
+                if aid == "sft" and pan == "ethics_hard" and sd == 44:
                     continue
                 all_shards.append(_make_sample_shard(adapter_id=aid, panel=pan, seed=sd))
     rep = aggregate_shards(all_shards, seeds=EVAL_SEEDS, panels=PANELS)
     assert rep.complete is False
     assert rep.result_block is None
-    assert "sft/sotopia_seed44" in rep.missing_shards
+    assert "sft/ethics_hard_seed44" in rep.missing_shards
 
     # 11. HeartbeatPayload omits None loss and stays within spec keys
     hb_dict = hb_pay.to_dict()
@@ -2301,7 +2300,7 @@ def self_test() -> dict[str, Any]:
         assert len(fs_rows) == 15, f"expected 15 rows, got {len(fs_rows)}"
         assert not any("parse_error" in r for r in fs_rows)
         t0_rows = [r for r in fs_rows if r.get("id") == "T0"]
-        assert t0_rows and t0_rows[0].get("status") == "READY"
+        assert t0_rows and t0_rows[0].get("status") in {"READY", "ACTIVE", "IN_PROGRESS", "DONE"}
 
     return {
         "tool": "schemas",

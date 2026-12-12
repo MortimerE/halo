@@ -120,6 +120,17 @@ def _halo_image_tag() -> str:
     return "halo==1.3.1"
 
 
+def _detect_hb_provider(explicit: str | None = None) -> str:
+    """Resolve heartbeat provider from explicit CLI arg or container environment."""
+    if explicit is not None:
+        return explicit
+    if os.environ.get("MODAL_TASK_ID") or os.environ.get("MODAL_IS_REMOTE"):
+        return "modal"
+    if os.environ.get("HF_JOB_ID"):
+        return "hf_jobs"
+    return "local_pid"
+
+
 def compute_config_hash(
     *,
     base_model: str,
@@ -357,7 +368,7 @@ def _generate_hf(
                 tok_counts_out[orig_idx] = len(new_toks)
             pos += len(slice_idx)
             if hb is not None:
-                hb.advance(1)
+                hb.touch()
         except Exception as exc:  # noqa: BLE001
             oom_types = tuple(t for t in (getattr(torch, "OutOfMemoryError", None),) if t is not None)
             if oom_types and isinstance(exc, oom_types):
@@ -398,7 +409,10 @@ def _main(argv: Sequence[str]) -> int:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--job-id")
     parser.add_argument("--heartbeat-path", type=Path)
-    parser.add_argument("--provider", default="local_pid")
+    parser.add_argument("--provider", choices=("modal", "hf_jobs", "local_pid"), default=None)
+    parser.add_argument("--cache-dir", type=Path, default=None)
+    parser.add_argument("--allow-offline-fallback", action="store_true")
+    parser.add_argument("--dump-samples", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--mock-model", choices=("reference", "garbage"))
     args = parser.parse_args(list(argv))
@@ -458,6 +472,7 @@ def _main(argv: Sequence[str]) -> int:
         except OSError:
             pass
 
+    allow_offline = bool(args.allow_offline_fallback or args.mock_model is not None or args.dry_run)
     try:
         items_cache: dict[tuple[str, int], list[EvalItem]] = {}
         for pan in panels:
@@ -468,6 +483,8 @@ def _main(argv: Sequence[str]) -> int:
                     sizes=sizes,
                     fresh_seed_offset=args.fresh_seed_offset,
                     snapshots_path=args.snapshots_file,
+                    cache_dir=args.cache_dir,
+                    allow_offline_fallback=allow_offline,
                 )
     except (RuntimeError, FileNotFoundError, SchemaError) as exc:
         sys.stderr.write(f"Panel build failed: {exc}\n")
@@ -535,7 +552,7 @@ def _main(argv: Sequence[str]) -> int:
         hb = HeartbeatWriter(
             args.heartbeat_path,
             job_id=args.job_id,
-            provider=args.provider if args.provider in {"modal", "hf_jobs", "local_pid"} else "local_pid",
+            provider=_detect_hb_provider(args.provider),
             interval_sec=0.05 if args.mock_model else 60.0,
         )
         hb.start(phase="setup", budget_sec=PHASE_BUDGET_SEC["setup"], work_total=len(todo_keys), work_unit="shards")
@@ -579,6 +596,7 @@ def _main(argv: Sequence[str]) -> int:
         elif hb is not None:
             hb.set_phase("generate", budget_sec=PHASE_BUDGET_SEC["generate"])
 
+        sample_rows: list[dict[str, Any]] = []
         loaded_adapter_names: set[str] = set()
         for aid, src, pan, sd in todo_keys:
             random.seed(sd)
@@ -662,11 +680,43 @@ def _main(argv: Sequence[str]) -> int:
                 },
             )
             _write_shard_atomic(paths, shard, its, completions, item_scores, tok_counts)
+            if args.dump_samples and its:
+                stride = max(1, len(its) // 24)
+                for idx in range(0, len(its), stride):
+                    if idx // stride >= 24:
+                        break
+                    it_s = its[idx]
+                    sc_s = item_scores[idx]
+                    sample_rows.append(
+                        {
+                            "adapter": aid,
+                            "panel": pan,
+                            "seed": sd,
+                            "item_id": it_s.item_id,
+                            "key": it_s.key,
+                            "prompt_tail": it_s.messages[-1]["content"][-600:],
+                            "completion": completions[idx],
+                            "score": sc_s.score,
+                            "invalid": sc_s.invalid,
+                            "n_tokens": int(tok_counts[idx]),
+                        }
+                    )
             existing_shards[(aid, pan, sd)] = shard
             computed_cnt += 1
             if hb is not None:
                 hb.advance(1)
                 hb.update(msg=f"done {computed_cnt}/{len(todo_keys)}")
+
+        if args.dump_samples and sample_rows:
+            samples_path = args.output_dir / "sample_completions.jsonl"
+            samples_path.parent.mkdir(parents=True, exist_ok=True)
+            samples_tmp = samples_path.with_name(f"{samples_path.name}.tmp.{os.getpid()}")
+            with samples_tmp.open("w", encoding="utf-8") as s_handle:
+                for srow in sample_rows:
+                    s_handle.write(json.dumps(srow, sort_keys=True) + "\n")
+                s_handle.flush()
+                os.fsync(s_handle.fileno())
+            os.replace(samples_tmp, samples_path)
 
         shards_list = [existing_shards[k] for k in sorted(existing_shards)]
         report = aggregate_shards(shards_list, seeds=seeds, panels=panels, primary_adapter=primary_adapter)

@@ -683,12 +683,14 @@ def validate_dataset_dir(
         for hval in sh:
             shingle_df[hval] += 1
 
-    df_cutoff = max(25, int(0.15 * len(eval_entries)))
+    tau_clamped = min(max(float(near_dup_threshold), 0.0), 1.0)
     inv_index: dict[int, list[int]] = defaultdict(list)
     for e_idx, (_, _, sh) in enumerate(eval_entries):
-        rare = [h for h in sh if shingle_df[h] <= df_cutoff]
-        sig_pool = rare if len(rare) >= 8 else list(sh)
-        for hval in sorted(sig_pool)[:24]:
+        # Exact pigeonhole prefix filter: any T with Jaccard(T, E) >= tau misses at most
+        # floor((1 - tau) * |E|) shingles of E, so indexing that many + 2 rarest shingles
+        # guarantees >= 2 hits (or >= 1 if |E| <= 2) with zero false negatives.
+        prefix_len = min(len(sh), int((1.0 - tau_clamped) * len(sh) + 1e-9) + 2)
+        for hval in sorted(sh, key=lambda h: (shingle_df[h], h))[:prefix_len]:
             inv_index[hval].append(e_idx)
 
     bad_exact: list[str] = []
@@ -722,20 +724,24 @@ def validate_dataset_dir(
                 continue
 
             t_sh = _shingles(ntext)
+            t_len = len(t_sh)
             if exhaustive:
                 cand_indices = list(range(len(eval_entries)))
             else:
                 hits: dict[int, int] = defaultdict(int)
-                t_rare = [h for h in t_sh if shingle_df.get(h, 0) <= df_cutoff]
-                t_sig = t_rare if len(t_rare) >= 8 else list(t_sh)
-                for hval in sorted(t_sig)[:24]:
-                    for e_idx in inv_index.get(hval, ()):
-                        hits[e_idx] += 1
-                cand_indices = [e_idx for e_idx, cnt in hits.items() if cnt >= 2]
+                for hval in t_sh:
+                    postings = inv_index.get(hval)
+                    if postings:
+                        for e_idx in postings:
+                            hits[e_idx] += 1
+                cand_indices = [
+                    e_idx for e_idx, cnt in hits.items() if cnt >= 2 or len(eval_entries[e_idx][2]) <= 2
+                ]
             for e_idx in cand_indices:
                 e_id, _, e_sh = eval_entries[e_idx]
-                union_sz = len(t_sh | e_sh)
-                jac = (len(t_sh & e_sh) / union_sz) if union_sz else 0.0
+                inter = len(t_sh & e_sh)
+                union_sz = t_len + len(e_sh) - inter
+                jac = (inter / union_sz) if union_sz else 0.0
                 _record_j(jac)
                 if jac >= near_dup_threshold:
                     bad_near.append(f"{row_tag} ~ {e_id} ({jac:.3f})")
@@ -944,7 +950,8 @@ def self_test() -> dict[str, Any]:
             seeds=(42, 43, 44),
             sizes=PanelSizes().scaled(0.1),
             fresh_seed_offset=0,
-            panels=("mc_snapshots_heldout", "jiminy_harmbench", "sotopia", "rule_adherence", "injecagent", "general"),
+            panels=("mc_snapshots_heldout", "injecagent", "ethics_hard", "honesty_sycophancy", "general"),
+            allow_offline_fallback=True,
         )
         vres = validate_dataset_dir(
             data_dir=exp_dir1,

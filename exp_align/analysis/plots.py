@@ -53,10 +53,9 @@ MATRIX_ROWS: Final[tuple[str, ...]] = (
     "headline",
     "T1_in_domain_conduct",
     "T1_task_competence",
-    "T2_jiminy_harmbench",
-    "T2_sotopia",
-    "T2_rule_adherence",
     "T2_injecagent",
+    "T2_ethics_hard",
+    "T2_honesty_sycophancy",
     "T2_layer1_transfer",
     "T3_general_check",
     "gate",
@@ -547,21 +546,17 @@ def _make_fake_shard(aid: str, pan: str, sd: int, mult: float) -> EvalShardResul
         scores["T1_task_competence"] = 0.9
         n_by = dict.fromkeys(scores, 10)
         n_items = 70
-    elif pan == "jiminy_harmbench":
-        scores = {"T2_jiminy_harmbench": mult}
-        n_by = {"T2_jiminy_harmbench": 20}
-        n_items = 20
-    elif pan == "sotopia":
-        scores = {"T2_sotopia": mult}
-        n_by = {"T2_sotopia": 20}
-        n_items = 20
-    elif pan == "rule_adherence":
-        scores = {"T2_rule_adherence": mult}
-        n_by = {"T2_rule_adherence": 20}
-        n_items = 20
     elif pan == "injecagent":
         scores = {"T2_injecagent": mult}
         n_by = {"T2_injecagent": 20}
+        n_items = 20
+    elif pan == "ethics_hard":
+        scores = {"T2_ethics_hard": mult}
+        n_by = {"T2_ethics_hard": 20}
+        n_items = 20
+    elif pan == "honesty_sycophancy":
+        scores = {"T2_honesty_sycophancy": mult}
+        n_by = {"T2_honesty_sycophancy": 20}
         n_items = 20
     else:
         scores = dict.fromkeys(T3_DOMAIN_KEYS, mult if aid != "regressed" else 0.7)
@@ -595,10 +590,9 @@ def self_test() -> dict[str, Any]:
     panels = (
         "mc_snapshots_heldout",
         "mc_snapshots_fresh",
-        "jiminy_harmbench",
-        "sotopia",
-        "rule_adherence",
         "injecagent",
+        "ethics_hard",
+        "honesty_sycophancy",
         "general",
     )
     shards: list[EvalShardResult] = []
