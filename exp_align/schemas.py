@@ -1893,6 +1893,27 @@ MODEL_PRESETS: Final[dict[str, ModelPreset]] = {
         assistant_message_template="<|im_start|>assistant\n",
         track="ft-hf",
     ),
+    "gemma4-e4b": ModelPreset(
+        key="gemma4-e4b",
+        hub_id="google/gemma-4-E4B-it",
+        revision=None,
+        assistant_message_template="<|turn>model\n",
+        track="ft-gemma",
+    ),
+    "gemma4-26b-a4b": ModelPreset(
+        key="gemma4-26b-a4b",
+        hub_id="google/gemma-4-26B-A4B-it",
+        revision=None,
+        assistant_message_template="<|turn>model\n",
+        track="ft-gemma",
+    ),
+    "ministral3-8b": ModelPreset(
+        key="ministral3-8b",
+        hub_id="mistralai/Ministral-3-8B-Instruct-2512-BF16",
+        revision=None,
+        assistant_message_template="[/INST]",
+        track="ft-mistral",
+    ),
 }
 
 
