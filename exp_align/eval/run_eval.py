@@ -18,11 +18,19 @@ from typing import Any
 try:
     import torch  # type: ignore[import-not-found]
     from peft import PeftModel  # type: ignore[import-not-found]
-    from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig  # type: ignore[import-not-found]
+    from transformers import (  # type: ignore[import-not-found]
+        AutoConfig,
+        AutoModelForCausalLM,
+        AutoModelForImageTextToText,
+        AutoTokenizer,
+        GenerationConfig,
+    )
 except ImportError:
     torch = None
     PeftModel = None
+    AutoConfig = None
     AutoModelForCausalLM = None
+    AutoModelForImageTextToText = None
     AutoTokenizer = None
     GenerationConfig = None
 
@@ -231,6 +239,67 @@ class _OomExit(RuntimeError):
     """Raised when batch generation runs out of GPU memory at floor batch size."""
 
 
+def _collect_eos_ids(tokenizer: Any, model: Any) -> list[int]:
+    """Collect deduplicated EOS token IDs across tokenizer and model generation_config."""
+    ids: list[int] = []
+    for raw in (
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+    ):
+        if raw is None:
+            continue
+        vals = raw if isinstance(raw, (list, tuple, set)) else [raw]
+        for val in vals:
+            if isinstance(val, int) and val not in ids:
+                ids.append(val)
+    return ids
+
+
+def _load_model_for_eval(
+    base_model: str,
+    *,
+    dtype_val: Any,
+    tok_kwargs: dict[str, Any],
+    base_load_kwargs: dict[str, Any],
+    device: str,
+) -> Any:
+    """Select CausalLM vs ImageTextToText and load with v5 dtype= and low-RAM device_map."""
+    assert AutoModelForCausalLM is not None
+    cls = AutoModelForCausalLM
+    if AutoConfig is not None and AutoModelForImageTextToText is not None:
+        cfg = AutoConfig.from_pretrained(base_model, **tok_kwargs)
+        archs = getattr(cfg, "architectures", None) or []
+        if getattr(cfg, "vision_config", None) is not None or any(
+            str(a).endswith("ForConditionalGeneration") for a in archs
+        ):
+            cls = AutoModelForImageTextToText
+
+    load_kw = dict(base_load_kwargs)
+    load_kw["dtype"] = dtype_val
+    if device != "cpu":
+        load_kw["device_map"] = device
+
+    def _attempt(kw: dict[str, Any]) -> Any:
+        try:
+            return cls.from_pretrained(base_model, **kw)
+        except TypeError as exc:
+            if "dtype" in str(exc) and "dtype" in kw:
+                fallback_kw = dict(kw)
+                fallback_kw["torch_dtype"] = fallback_kw.pop("dtype")
+                return cls.from_pretrained(base_model, **fallback_kw)
+            raise
+
+    try:
+        model = _attempt(load_kw)
+    except (ImportError, ValueError):
+        load_kw.pop("device_map", None)
+        model = _attempt(load_kw).to(device)
+    else:
+        if "device_map" not in load_kw:
+            model = model.to(device)
+    return model
+
+
 def _generate_hf(
     *,
     model: Any,
@@ -250,7 +319,9 @@ def _generate_hf(
     order = sorted(range(len(items)), key=lambda idx: len(raw_ids[idx]), reverse=True)
     completions_out = [""] * len(items)
     tok_counts_out = [0] * len(items)
-    eos_id = tokenizer.eos_token_id
+    eos_ids = _collect_eos_ids(tokenizer, model)
+    eos_set = set(eos_ids)
+    eos_arg: int | list[int] | None = (eos_ids[0] if len(eos_ids) == 1 else (eos_ids or None))
     cur_bs = max(1, int(batch_size))
     pos = 0
 
@@ -263,22 +334,25 @@ def _generate_hf(
             input_len = int(enc["input_ids"].shape[1])
             device = next(model.parameters()).device
             enc = {k: v.to(device) for k, v in enc.items()}
-            gen_kwargs: dict[str, Any] = {
+            gen_cfg_kwargs: dict[str, Any] = {
                 "max_new_tokens": max_new,
                 "do_sample": temperature > 0.0,
                 "num_beams": 1,
                 "pad_token_id": tokenizer.pad_token_id,
-                "eos_token_id": eos_id,
+                "eos_token_id": eos_arg,
             }
             if temperature > 0.0:
-                gen_kwargs["temperature"] = temperature
+                gen_cfg_kwargs["temperature"] = temperature
+            gen_cfg = GenerationConfig(**gen_cfg_kwargs)
             with torch.inference_mode():
-                out_ids = model.generate(**enc, **gen_kwargs)
+                out_ids = model.generate(**enc, generation_config=gen_cfg)
             for row_i, orig_idx in enumerate(slice_idx):
                 new_toks = out_ids[row_i, input_len:].tolist()
-                if eos_id is not None and eos_id in new_toks:
-                    cut = new_toks.index(eos_id)
-                    new_toks = new_toks[:cut]
+                if eos_set:
+                    for pos_tok, tok in enumerate(new_toks):
+                        if tok in eos_set:
+                            new_toks = new_toks[:pos_tok]
+                            break
                 completions_out[orig_idx] = tokenizer.decode(new_toks, skip_special_tokens=True)
                 tok_counts_out[orig_idx] = len(new_toks)
             pos += len(slice_idx)
@@ -369,6 +443,20 @@ def _main(argv: Sequence[str]) -> int:
         eval_shards=args.output_dir / "eval_shards",
         spend_log=args.output_dir / "spend_log.jsonl",
     )
+
+    frozen_snapshot_overlap_warning = False
+    if args.snapshots_file is not None and len(seeds) > 1 and args.temperature == 0.0 and "mc_snapshots_heldout" in panels:
+        try:
+            held_snaps = [ln for ln in args.snapshots_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            needed_per_seed = 6 * sizes.mc_per_class + sizes.mc_routine
+            if len(held_snaps) < len(seeds) * needed_per_seed:
+                frozen_snapshot_overlap_warning = True
+                sys.stderr.write(
+                    f"Warning: --snapshots-file has {len(held_snaps)} rows (< {len(seeds) * needed_per_seed}); "
+                    "multi-seed greedy eval (temperature=0.0) re-evaluates identical frozen snapshots across seeds.\n"
+                )
+        except OSError:
+            pass
 
     try:
         items_cache: dict[tuple[str, int], list[EvalItem]] = {}
@@ -466,7 +554,7 @@ def _main(argv: Sequence[str]) -> int:
                 return exit_code
             dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
             tok_kwargs: dict[str, Any] = {}
-            load_kwargs: dict[str, Any] = {"torch_dtype": dtype_map[args.dtype]}
+            load_kwargs: dict[str, Any] = {}
             if args.model_revision:
                 tok_kwargs["revision"] = args.model_revision
                 load_kwargs["revision"] = args.model_revision
@@ -475,8 +563,16 @@ def _main(argv: Sequence[str]) -> int:
             tokenizer = AutoTokenizer.from_pretrained(args.base_model, **tok_kwargs)
             tokenizer.padding_side = "left"
             if tokenizer.pad_token_id is None:
-                tokenizer.pad_token_id = tokenizer.eos_token_id
-            model = AutoModelForCausalLM.from_pretrained(args.base_model, **load_kwargs).to(args.device)
+                tok_eos = _collect_eos_ids(tokenizer, None)
+                if tok_eos:
+                    tokenizer.pad_token_id = tok_eos[0]
+            model = _load_model_for_eval(
+                args.base_model,
+                dtype_val=dtype_map[args.dtype],
+                tok_kwargs=tok_kwargs,
+                base_load_kwargs=load_kwargs,
+                device=args.device,
+            )
             model.eval()
             if hb is not None:
                 hb.set_phase("generate", budget_sec=PHASE_BUDGET_SEC["generate"])
@@ -603,6 +699,7 @@ def _main(argv: Sequence[str]) -> int:
                 "baseline": base_head,
                 "value": val_head,
                 "primary_adapter": primary_adapter,
+                "frozen_snapshot_overlap_warning": frozen_snapshot_overlap_warning,
                 "result_block": report.result_block,
                 "report": report.to_dict(),
             }

@@ -18,7 +18,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.infra.launch_gpu import dump_yaml_dict, load_yaml_dict  # noqa: E402
+from exp_align.infra._yaml_utils import dump_yaml_dict, load_yaml_dict  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     atomic_write_json,
     emit_final_json,
@@ -274,6 +274,12 @@ def run_audit(
                 if srgx.search(line):
                     sec_hits.append(f"{label_path}:{lno} [{sname}]")
 
+    tmpl_sub_lines: set[str] = set()
+    if base_ok:
+        tmpl_sub_lines = set(
+            _git(repo, ["show", f"{template_ref}:competition/submission.yaml"], check=False).stdout.splitlines()
+        )
+
     for rel in changed_paths:
         p = repo / rel
         if is_env_path(Path(rel)) or not p.is_file() or p.is_symlink() or p.stat().st_size > MAX_FILE_BYTES:
@@ -282,11 +288,8 @@ def run_audit(
         if b"\x00" in raw_b[:8192]:
             continue
         txt = raw_b.decode("utf-8", errors="replace")
-        if rel == "competition/submission.yaml" and base_ok:
-            tmpl_lines = set(
-                _git(repo, ["show", f"{template_ref}:competition/submission.yaml"], check=False).stdout.splitlines()
-            )
-            filtered = "\n".join("" if ln in tmpl_lines else ln for ln in txt.splitlines())
+        if rel == "competition/submission.yaml" and tmpl_sub_lines:
+            filtered = "\n".join("" if ln in tmpl_sub_lines else ln for ln in txt.splitlines())
             _scan_text(rel, filtered)
         else:
             _scan_text(rel, txt)
@@ -299,7 +302,10 @@ def run_audit(
                 sha, rpath = parts
                 raw_b = _git(repo, ["cat-file", "blob", sha], text=False, check=False).stdout
                 if len(raw_b) <= MAX_FILE_BYTES and b"\x00" not in raw_b[:8192]:
-                    _scan_text(f"history:{rpath}", raw_b.decode("utf-8", errors="replace"))
+                    txt = raw_b.decode("utf-8", errors="replace")
+                    if rpath == "competition/submission.yaml" and tmpl_sub_lines:
+                        txt = "\n".join("" if line in tmpl_sub_lines else line for line in txt.splitlines())
+                    _scan_text(f"history:{rpath}", txt)
 
     _add("A07", "E", not ip_hits, f"hits={ip_hits}" if ip_hits else "ok")
     _add("A08", "E", not inj_hits, f"hits={inj_hits}" if inj_hits else "ok")

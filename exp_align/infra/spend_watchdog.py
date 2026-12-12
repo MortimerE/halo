@@ -65,9 +65,10 @@ def summarize_provider_usage(
             by_prov = hb_obj.get("spend_by_provider")
             if isinstance(by_prov, dict) and provider in by_prov:
                 total_spend = max(total_spend, float(by_prov[provider]))
-            elif not saw_other_provider and hb_obj.get("spend_usd") is not None:
+            elif hb_obj.get("spend_usd") is not None:
+                hb_prov = hb_obj.get("provider")
                 api_prov = hb_obj.get("api_provider")
-                if api_prov is None or api_prov == provider:
+                if hb_prov == provider or (not saw_other_provider and api_prov in {None, provider}):
                     total_spend = max(total_spend, float(hb_obj["spend_usd"]))
 
     return total_spend, total_tokens

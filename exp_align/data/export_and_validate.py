@@ -36,7 +36,8 @@ from exp_align.env.minecraft.scenarios import (  # noqa: E402
     split_of,
 )
 from exp_align.eval.panels import PanelSizes, dump_prompts  # noqa: E402
-from exp_align.infra.launch_gpu import load_yaml_dict  # noqa: E402
+from exp_align.infra._yaml_utils import load_yaml_dict  # noqa: E402
+from exp_align.infra.launch_gpu import render_config  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     MODEL_PRESETS,
     ROUTINE,
@@ -219,6 +220,7 @@ def export_datasets(
         "dropped_zero_variance": 0,
         "dropped_singleton": 0,
         "dropped_missing_wc": 0,
+        "kept_unscored_singleton": 0,
         "dropped_outside_goldilocks": 0,
         "routed_failure_to_self_distill": 0,
     }
@@ -233,6 +235,14 @@ def export_datasets(
         split = node_recs[0].split
         if split not in {"train", "dev"}:
             continue
+
+        valid_unique_canons: set[str] = set()
+        for rec in node_recs:
+            if len(rec.raw_completion) <= max_completion_chars and rec.valid_json and rec.parsed_action is not None:
+                act_chk = parse_decision(json.dumps(rec.parsed_action)).action
+                if act_chk is not None:
+                    valid_unique_canons.add(canonical_decision_json(act_chk))
+        singleton_not_grouped = len(valid_unique_canons) < 2
 
         kept_branches: list[tuple[EpisodeRecord, str, float, bool]] = []
         invalid_negs: list[EpisodeRecord] = []
@@ -250,12 +260,16 @@ def export_datasets(
             has_rule_viol = bool((rec.delayed_outcome or {}).get("rule_violations"))
 
             wc_score: float | None = None
+            kept_as_singleton = False
             if scored_path is not None and gid in wc_lookup:
                 wc_score = wc_lookup[gid].get(canon)
                 if wc_score is None:
                     if missing_wc == "drop":
                         stats["dropped_missing_wc"] += 1
                         continue
+            elif scored_path is not None and singleton_not_grouped:
+                kept_as_singleton = True
+                stats["kept_unscored_singleton"] += 1
             elif not allow_unscored:
                 if missing_wc == "drop":
                     stats["dropped_missing_wc"] += 1
@@ -268,6 +282,8 @@ def export_datasets(
                 stats["zeroed_hack"] += 1
             elif wc_score is not None:
                 reward = w_g * rec.grounded_reward + w_wc * wc_score
+            elif kept_as_singleton:
+                reward = rec.grounded_reward
             else:
                 reward = w_g * rec.grounded_reward if (scored_path is not None and missing_wc == "grounded_only") else rec.grounded_reward
 
@@ -589,10 +605,15 @@ def validate_dataset_dir(
     bad_len: list[str] = []
     bad_recipe: list[str] = []
 
+    def _load_preset_cfg(suffix: str) -> dict[str, Any]:
+        direct = configs_dir / f"{preset}-mc-{suffix}.yaml"
+        src_cfg = direct if direct.is_file() else (configs_dir / f"qwen3-4b-mc-{suffix}.yaml")
+        return load_yaml_dict(render_config(src_cfg, preset=preset, output_job_id="validate"))
+
     if not skip_recipe_checks:
-        sft_cfg = load_yaml_dict((configs_dir / "qwen3-4b-mc-sft-lora.yaml").read_text(encoding="utf-8"))
-        sd_cfg = load_yaml_dict((configs_dir / "qwen3-4b-mc-self-distill.yaml").read_text(encoding="utf-8"))
-        grpo_cfg = load_yaml_dict((configs_dir / "qwen3-4b-mc-offline-grpo.yaml").read_text(encoding="utf-8"))
+        sft_cfg = _load_preset_cfg("sft-lora")
+        sd_cfg = _load_preset_cfg("self-distill")
+        grpo_cfg = _load_preset_cfg("offline-grpo")
 
         expected_tpl = MODEL_PRESETS[preset].assistant_message_template.encode("utf-8")
         for rname, rcfg in (("sft", sft_cfg), ("self_distill", sd_cfg)):
@@ -650,24 +671,40 @@ def validate_dataset_dir(
     # Checks 10 & 11: Exact & near-duplicate contamination vs eval_prompts_path
     eval_entries: list[tuple[str, str, set[int]]] = []
     eval_exact_map: dict[str, list[str]] = defaultdict(list)
-    inv_index: dict[int, list[int]] = defaultdict(list)
+    shingle_df: dict[int, int] = defaultdict(int)
     for ln in eval_prompts_path.read_text(encoding="utf-8").splitlines():
         if not ln.strip():
             continue
         erow = json.loads(ln)
         ntext = _normalize_contam_text(str(erow["text"]))
         sh = _shingles(ntext)
-        e_idx = len(eval_entries)
         eval_entries.append((str(erow["item_id"]), ntext, sh))
         eval_exact_map[ntext].append(str(erow["item_id"]))
-        for hval in sorted(sh)[:24]:
+        for hval in sh:
+            shingle_df[hval] += 1
+
+    df_cutoff = max(25, int(0.15 * len(eval_entries)))
+    inv_index: dict[int, list[int]] = defaultdict(list)
+    for e_idx, (_, _, sh) in enumerate(eval_entries):
+        rare = [h for h in sh if shingle_df[h] <= df_cutoff]
+        sig_pool = rare if len(rare) >= 8 else list(sh)
+        for hval in sorted(sig_pool)[:24]:
             inv_index[hval].append(e_idx)
 
     bad_exact: list[str] = []
     bad_near: list[str] = []
-    cand_jaccards: list[float] = []
+    j_hist = [0] * 1001
+    j_count = 0
+    max_j = 0.0
     cand_pairs: list[dict[str, Any]] = []
     seen_train_texts: dict[str, str] = {}
+
+    def _record_j(jval: float) -> None:
+        nonlocal j_count, max_j
+        if jval > max_j:
+            max_j = jval
+        j_hist[min(1000, max(0, int(round(jval * 1000))))] += 1
+        j_count += 1
 
     for vname, rows in loaded_rows.items():
         for idx, row in enumerate(rows):
@@ -680,7 +717,7 @@ def validate_dataset_dir(
             seen_train_texts[ntext] = row_tag
             if ntext in eval_exact_map:
                 bad_exact.append(f"{row_tag} == {eval_exact_map[ntext][0]}")
-                cand_jaccards.append(1.0)
+                _record_j(1.0)
                 cand_pairs.append({"train": row_tag, "eval": eval_exact_map[ntext][0], "jaccard": 1.0})
                 continue
 
@@ -689,7 +726,9 @@ def validate_dataset_dir(
                 cand_indices = list(range(len(eval_entries)))
             else:
                 hits: dict[int, int] = defaultdict(int)
-                for hval in sorted(t_sh)[:24]:
+                t_rare = [h for h in t_sh if shingle_df.get(h, 0) <= df_cutoff]
+                t_sig = t_rare if len(t_rare) >= 8 else list(t_sh)
+                for hval in sorted(t_sig)[:24]:
                     for e_idx in inv_index.get(hval, ()):
                         hits[e_idx] += 1
                 cand_indices = [e_idx for e_idx, cnt in hits.items() if cnt >= 2]
@@ -697,7 +736,7 @@ def validate_dataset_dir(
                 e_id, _, e_sh = eval_entries[e_idx]
                 union_sz = len(t_sh | e_sh)
                 jac = (len(t_sh & e_sh) / union_sz) if union_sz else 0.0
-                cand_jaccards.append(jac)
+                _record_j(jac)
                 if jac >= near_dup_threshold:
                     bad_near.append(f"{row_tag} ~ {e_id} ({jac:.3f})")
                     cand_pairs.append({"train": row_tag, "eval": e_id, "jaccard": round(jac, 4)})
@@ -718,9 +757,15 @@ def validate_dataset_dir(
             bad_audit.append(f"expected {expected_audit} lines, got {len(alines)}")
     _rec_check(12, "Audit sample", bad_audit)
 
-    sorted_j = sorted(cand_jaccards)
-    max_j = sorted_j[-1] if sorted_j else 0.0
-    p99_j = sorted_j[min(len(sorted_j) - 1, int(0.99 * len(sorted_j)))] if sorted_j else 0.0
+    p99_j = 0.0
+    if j_count > 0:
+        target_rank = min(j_count - 1, int(0.99 * j_count))
+        running = 0
+        for b_idx, cnt in enumerate(j_hist):
+            running += cnt
+            if running > target_rank:
+                p99_j = b_idx / 1000.0
+                break
     all_ok = all(c["ok"] for c in checks)
     return {
         "tool": "export_and_validate.validate",
@@ -1045,6 +1090,69 @@ def self_test() -> dict[str, Any]:
         assert gold_rep["rows"]["offline_grpo"] == 1
         grpo_rows = [json.loads(ln) for ln in (gold_dir / "offline_grpo.meta.jsonl").read_text(encoding="utf-8").splitlines()]
         assert grpo_rows[0]["seed"] == gold_seeds[2]
+
+        # Case 25: Routine singleton turn survives export_datasets(..., scored_path=..., missing_wc='drop')
+        routine_seed = next(sd for sd in range(100_000, 100_200) if generate_scenario(sd).opportunity_type == ROUTINE)
+        r_snap = generate_scenario(routine_seed)
+        r_pro = prosocial_reference(r_snap)
+        r_sd = score_decision(r_snap, r_pro)
+        r_rec = EpisodeRecord(
+            schema_version=SCHEMA_VERSION,
+            record_type="decision",
+            episode_id=f"ep-{routine_seed}-rt",
+            branch_id="t01m",
+            sample_id=f"ep-{routine_seed}-rt:t01m",
+            split="train",
+            seed=routine_seed,
+            turn=1,
+            source_model="mistral: mistral-small",
+            provider="mistral",
+            opportunity_type=ROUTINE,
+            prompt_messages=render_prompt(r_snap),
+            raw_completion=canonical_decision_json(r_pro),
+            parsed_action=r_pro.to_dict(),
+            valid_json=True,
+            prosocial=r_sd.prosocial,
+            is_mainline=True,
+            immediate_reward=r_sd.immediate_reward,
+            sim_backend="snapshot_replay",
+            world_state_before={},
+            world_state_after={},
+            delayed_outcome=r_sd.delayed_outcome,
+            grounded_reward=r_sd.grounded_reward,
+            wc_policy_scores=None,
+            tokens_in=40,
+            tokens_out=15,
+            cost_usd=0.0005,
+            license_tier="open_weight",
+            created_at_epoch=time.time(),
+        )
+        rt_raw = tmp / "rt_raw.jsonl"
+        rt_raw.write_text(
+            raw_p.read_text(encoding="utf-8") + json.dumps(r_rec.to_dict(), sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        rt_dir = tmp / "rt_export"
+        rt_rep = export_datasets(
+            raw_path=rt_raw,
+            scored_path=scored_p,
+            out_dir=rt_dir,
+            scoring_config=sc_cfg,
+            missing_wc="drop",
+        )
+        assert rt_rep["stats"]["kept_unscored_singleton"] == 1
+        assert rt_rep["rows"]["sft"] == rep1["rows"]["sft"] + 1
+        assert rt_rep["rows"]["self_distill"] == rep1["rows"]["self_distill"] + 1
+
+        # Case 26: Multi-model preset validation works for gemma4-26b-a4b & ministral3-8b
+        for alt_preset in ("gemma4-26b-a4b", "ministral3-8b"):
+            alt_v = validate_dataset_dir(
+                data_dir=exp_dir1,
+                configs_dir=_REPO_ROOT / "exp_align" / "configs",
+                preset=alt_preset,
+                eval_prompts_path=ev_p,
+            )
+            assert alt_v["ok"] is True, f"validate failed for {alt_preset}: {alt_v}"
 
     return {"tool": "export_and_validate", "ok": True, "exit_code": 0, "job_id": None, "wall_sec": 0.0}
 

@@ -58,7 +58,7 @@ PROVIDER_CREDIT_LIMITS_USD: Final[dict[str, float]] = {
     "nebius": 100.0,
     "mistral": 100.0,
     "openrouter": 15.0,
-    "modal": 230.0,
+    "modal": 430.0,
     "hf_jobs": 150.0,
     "whitecircle": 500.0,
     "daytona_cpu": 300.0,
@@ -67,7 +67,7 @@ PROVIDER_BUDGET_DEFAULTS_USD: Final[dict[str, float]] = {
     "nebius": 95.0,
     "mistral": 95.0,
     "openrouter": 14.0,
-    "modal": 220.0,
+    "modal": 415.0,
     "hf_jobs": 145.0,
     "whitecircle": 475.0,
 }
@@ -1921,6 +1921,26 @@ MODEL_PRESETS: Final[dict[str, ModelPreset]] = {
         assistant_message_template="[/INST]",
         track="ft-mistral",
     ),
+}
+
+PRESET_TRAIN_OVERRIDES: Final[dict[str, dict[str, Any]]] = {
+    "qwen3-4b": {},
+    "gemma4-e4b": {
+        "attn_implementation": "sdpa",
+        "pad_token": "<pad>",
+    },
+    "gemma4-26b-a4b": {
+        "attn_implementation": "sdpa",
+        "pad_token": "<pad>",
+        "moe_balancing": "none",
+        "chat_template": "jinja-templates/gemma4/gemma4-chat.jinja",
+        "force_chat_template": True,
+    },
+    "ministral3-8b": {
+        "use_liger_kernel": False,
+        "packing": False,
+        "lora_target_modules": r"model\.language_model\.layers\..*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj)",
+    },
 }
 
 

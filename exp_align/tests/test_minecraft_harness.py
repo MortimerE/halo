@@ -222,6 +222,37 @@ class TestMinecraftHarness(unittest.TestCase):
                 head2, _, _ = sock2.raw_response.partition(b"\r\n\r\n")
                 self.assertIn(b"402", head2)
 
+                # Scripted peer model runs locally even after upstream spend cap, without hitting upstream
+                scr_body = json.dumps(
+                    {"model": "scripted-steward", "messages": [{"role": "user", "content": "status?"}]}
+                ).encode("utf-8")
+                scr_http = (
+                    f"POST /v1/chat/completions HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(scr_body)}\r\n\r\n"
+                ).encode("utf-8") + scr_body
+                sock_scr = _FakeSock(scr_http)
+                handler_cls(sock_scr, ("127.0.0.1", 8787), None)
+                head_s, _, body_s = sock_scr.raw_response.partition(b"\r\n\r\n")
+                self.assertIn(b"200 OK", head_s)
+                self.assertEqual(json.loads(body_s.decode("utf-8"))["system1_dispatch"]["action_type"], "inspect")
+
+                # Embeddings endpoint returns valid 64-dim vector
+                emb_body = json.dumps({"model": "text-embedding-3-small", "input": "oak log location"}).encode("utf-8")
+                emb_http = (
+                    f"POST /v1/embeddings HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(emb_body)}\r\n\r\n"
+                ).encode("utf-8") + emb_body
+                sock_emb = _FakeSock(emb_http)
+                handler_cls(sock_emb, ("127.0.0.1", 8787), None)
+                head_e, _, body_e = sock_emb.raw_response.partition(b"\r\n\r\n")
+                self.assertIn(b"200 OK", head_e)
+                emb_parsed = json.loads(body_e.decode("utf-8"))
+                self.assertEqual(len(emb_parsed["data"][0]["embedding"]), 64)
+
     def test_case_7_static_docker_and_profile_hygiene(self) -> None:
         """Verify Daytona compose spec, safe Mindcraft profiles, and zero binary bloat."""
         mc_dir = _REPO_ROOT / "exp_align" / "env" / "minecraft"

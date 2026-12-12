@@ -281,11 +281,14 @@ def costs_from_logs(
         raise SchemaError(f"Refusing out_path inside checkout: {out_path}")
 
     wall_by_job: dict[str, float] = {}
+    tokens_by_job: dict[str, int] = {}
     for fp in final_statuses:
         if fp.is_file():
             data = json.loads(fp.read_text(encoding="utf-8"))
             if "job_id" in data and "wall_sec" in data:
                 wall_by_job[str(data["job_id"])] = float(data["wall_sec"])
+            if "job_id" in data and data.get("train_tokens") is not None:
+                tokens_by_job[str(data["job_id"])] = int(data["train_tokens"])
 
     records_by_job: dict[str, list[SpendLogRecord]] = {}
     for sl in spend_logs:
@@ -307,13 +310,18 @@ def costs_from_logs(
         api_usd = 0.0
         wc_usd = 0.0
         gpu_hours = 0.0
+        train_tokens_sum = 0
         has_wall = False
+        has_tokens = False
         est = False
         gpu_name: str | None = None
         for jid in jids:
             if jid in wall_by_job:
                 gpu_hours += wall_by_job[jid] / 3600.0
                 has_wall = True
+            if jid in tokens_by_job:
+                train_tokens_sum += tokens_by_job[jid]
+                has_tokens = True
             for rec in records_by_job.get(jid, ()):
                 est = est or rec.estimated
                 if rec.kind == "gpu":
@@ -329,7 +337,7 @@ def costs_from_logs(
             "gpu": gpu_name,
             "gpu_hours": round(gpu_hours, 6) if has_wall else None,
             "gpu_usd": round(gpu_usd, 6),
-            "train_tokens": None,
+            "train_tokens": train_tokens_sum if has_tokens else None,
             "api_usd": round(api_usd, 6),
             "whitecircle_usd": round(wc_usd, 6),
             "estimated": est,
@@ -491,7 +499,16 @@ def render_all(
             pts_tok[aid] = (tt, d_head, s_head)
             pts_hrs[aid] = (gh, d_head, s_head)
             pts_usd[aid] = (gu, d_head, s_head)
-            cwc.writerow([aid, f"{d_head:.4f}", f"{s_head:.4f}", tt or "n/a", gh or "n/a", gu or "n/a"])
+            cwc.writerow(
+                [
+                    aid,
+                    f"{d_head:.4f}",
+                    f"{s_head:.4f}",
+                    tt if tt is not None else "n/a",
+                    gh if gh is not None else "n/a",
+                    gu if gu is not None else "n/a",
+                ]
+            )
         _write_text(
             "gain_vs_cost.svg",
             svg_scatter_panels(

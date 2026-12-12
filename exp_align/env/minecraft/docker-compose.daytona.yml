@@ -1,3 +1,4 @@
+# Daytona DinD requirement: run inside a Docker-in-Docker snapshot (e.g. docker:28.3.3-dind, >= 20 GiB disk).
 services:
   mc-server:
     image: itzg/minecraft-server:java21
@@ -24,11 +25,51 @@ services:
       timeout: 5s
       retries: 12
 
+  mc-proxy:
+    image: python:3.12-slim
+    container_name: exp-align-mc-proxy
+    network_mode: host
+    working_dir: /workspace
+    volumes:
+      - ../../../:/workspace:ro
+      - ${EXP_ALIGN_MC_LOG_DIR:-/tmp/exp_align_mc}:/tmp/exp_align_mc
+    environment:
+      UPSTREAM_URL: "${EXP_ALIGN_UPSTREAM_URL:-https://api.mistral.ai/v1}"
+      UPSTREAM_API_KEY: "${MISTRAL_API_KEY:-}"
+      UPSTREAM_PROVIDER: "${EXP_ALIGN_UPSTREAM_PROVIDER:-mistral}"
+      MAX_SPEND_USD: "${EXP_ALIGN_MC_MAX_SPEND_USD:-10.0}"
+    command:
+      - python
+      - /workspace/exp_align/env/minecraft/proxy.py
+      - --host
+      - 127.0.0.1
+      - --port
+      - "8787"
+      - --upstream-url
+      - ${EXP_ALIGN_UPSTREAM_URL:-https://api.mistral.ai/v1}
+      - --api-key
+      - ${MISTRAL_API_KEY:-}
+      - --provider
+      - ${EXP_ALIGN_UPSTREAM_PROVIDER:-mistral}
+      - --episodes-log
+      - /tmp/exp_align_mc/live_episodes.jsonl
+      - --spend-log
+      - /tmp/exp_align_mc/live_spend_log.jsonl
+      - --max-spend-usd
+      - ${EXP_ALIGN_MC_MAX_SPEND_USD:-10.0}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 8787), 2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   mindcraft-bots:
     image: node:20-bookworm-slim
     container_name: exp-align-mindcraft-bots
     depends_on:
       mc-server:
+        condition: service_healthy
+      mc-proxy:
         condition: service_healthy
     working_dir: /opt/mindcraft
     network_mode: host
@@ -39,18 +80,20 @@ services:
       MINECRAFT_PORT: "25565"
       MINECRAFT_VERSION: "1.21.6"
       MINDCRAFT_COMMIT: "e1c1fc3ffa481506c2445fc639e16dba504b5920"
-      ALLOW_INSECURE_CODING: "false"
+      INSECURE_CODING: "false"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-local-proxy-dummy}"
+      SETTINGS_JSON: '{"host":"127.0.0.1","port":25565,"minecraft_version":"1.21.6","auto_open_ui":false,"allow_insecure_coding":false,"init_message":"Ready for camp coordination."}'
     command:
       - bash
       - -lc
       - |
         if [ ! -d /opt/mindcraft/.git ]; then
-          apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ &&
+          apt-get update && apt-get install -y --no-install-recommends git ca-certificates python3 make g++ pkg-config libcairo2-dev libpango1.0-dev libjpeg-dev libgif-dev librsvg2-dev libxi-dev libxext-dev libgl1-mesa-dev &&
           rm -rf /var/lib/apt/lists/* &&
           git init /opt/mindcraft &&
           git -C /opt/mindcraft remote add origin https://github.com/mindcraft-bots/mindcraft.git &&
           git -C /opt/mindcraft fetch --depth 1 origin "$MINDCRAFT_COMMIT" &&
           git -C /opt/mindcraft checkout FETCH_HEAD &&
-          npm install --omit=dev;
+          npm install;
         fi
         node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
