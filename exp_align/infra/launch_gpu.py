@@ -31,14 +31,26 @@ try:
 except ImportError:
     yaml = None
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RESOLVED_FILE = Path(__file__).resolve()
+_REPO_ROOT = (
+    _RESOLVED_FILE.parents[2]
+    if len(_RESOLVED_FILE.parents) > 2 and (_RESOLVED_FILE.parents[2] / "exp_align").is_dir()
+    else Path("/workspace")
+)
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from exp_align.infra._yaml_utils import (  # noqa: E402,F401
+    _fallback_yaml_dump,
+    _fallback_yaml_load,
+    dump_yaml_dict,
+    load_yaml_dict,
+)
 from exp_align.schemas import (  # noqa: E402
     JOB_ID_PATTERN,
     MODEL_PRESETS,
     PHASE_BUDGET_SEC,
+    PRESET_TRAIN_OVERRIDES,
     SCHEMA_VERSION,
     HeartbeatWriter,
     SchemaError,
@@ -54,12 +66,49 @@ DEFAULT_ARCHIVE_INTERVAL_SEC: Final = 1800.0
 DEFAULT_SAVE_EVERY_MIN: Final = 5
 MAX_ARCHIVED_CHECKPOINTS: Final = 2
 
+HF_JOBS_VALID_FLAVORS: Final = frozenset(
+    {
+        "cpu-basic",
+        "cpu-upgrade",
+        "cpu-performance",
+        "cpu-xl",
+        "t4-small",
+        "t4-medium",
+        "l4x1",
+        "l4x4",
+        "l40sx1",
+        "l40sx4",
+        "l40sx8",
+        "a10g-small",
+        "a10g-large",
+        "a10g-largex2",
+        "a10g-largex4",
+        "a100-large",
+        "a100x4",
+        "a100x8",
+        "h200",
+        "h200x2",
+        "h200x4",
+        "h200x8",
+        "rtx-pro-6000",
+        "rtx-pro-6000x2",
+        "rtx-pro-6000x4",
+        "rtx-pro-6000x8",
+    }
+)
+MODAL_GPU_MAP: Final[dict[str, str]] = {
+    "h100": "H100",
+    "h200": "H200",
+    "b200": "B200",
+}
+
 _LOSS_RE: Final = re.compile(r"['\"]loss['\"]\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)", re.IGNORECASE)
 _GRAD_NORM_RE: Final = re.compile(
     r"['\"]grad_norm['\"]\s*:\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|nan|inf|-inf)",
     re.IGNORECASE,
 )
 _STEP_RE: Final = re.compile(r"\b(?:step|global_step)['\"\s:=]+(\d+)\b", re.IGNORECASE)
+_TRAIN_TOKENS_RE: Final = re.compile(r"['\"]?(?:total_tokens|train_tokens)['\"]?\s*[:=]\s*(\d+)", re.IGNORECASE)
 _CKPT_DIR_RE: Final = re.compile(r"^checkpoint-(\d+)$")
 
 _SELF_DISTILL_FORBIDDEN_KEYS: Final = frozenset(
@@ -68,195 +117,6 @@ _SELF_DISTILL_FORBIDDEN_KEYS: Final = frozenset(
 _OFFLINE_GRPO_FORBIDDEN_KEYS: Final = frozenset(
     {"conversation_field", "rewards", "scale_rewards", "use_maxrl", "max_length"}
 )
-
-
-def _strip_yaml_comment(line: str) -> str:
-    """Strip unquoted YAML comment suffix cleanly."""
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            return line[:idx]
-    return line
-
-
-def _parse_yaml_scalar(raw: str) -> Any:
-    """Parse a YAML scalar or inline JSON-style value without PyYAML."""
-    val = raw.strip()
-    if not val or val in {"null", "Null", "NULL", "~"}:
-        return None
-    if val in {"true", "True", "TRUE"}:
-        return True
-    if val in {"false", "False", "FALSE"}:
-        return False
-    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
-        return bytes(val[1:-1], "utf-8").decode("unicode_escape")
-    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
-        return val[1:-1].replace("''", "'")
-    if val.startswith("[") and val.endswith("]"):
-        inner = val[1:-1].strip()
-        return [] if not inner else [_parse_yaml_scalar(item) for item in inner.split(",")]
-    if val.startswith("{") and val.endswith("}"):
-        inner = val[1:-1].strip()
-        if not inner:
-            return {}
-        out: dict[str, Any] = {}
-        for part in inner.split(","):
-            if ":" not in part:
-                raise ValueError(f"Unsupported inline YAML mapping entry: {part!r}")
-            k, v = part.split(":", 1)
-            out[k.strip()] = _parse_yaml_scalar(v)
-        return out
-    try:
-        return int(val)
-    except ValueError:
-        pass
-    try:
-        return float(val)
-    except ValueError:
-        pass
-    return val
-
-
-def _fallback_yaml_load(text: str) -> dict[str, Any]:
-    """Minimal deterministic YAML subset parser for flat/nested mappings and lists."""
-    tokens: list[tuple[int, str]] = []
-    for raw_line in text.splitlines():
-        cleaned = _strip_yaml_comment(raw_line).rstrip()
-        if not cleaned.strip():
-            continue
-        indent = len(cleaned) - len(cleaned.lstrip(" "))
-        tokens.append((indent, cleaned.lstrip(" ")))
-
-    def parse_block(idx: int, base_indent: int) -> tuple[Any, int]:
-        if idx >= len(tokens):
-            return {}, idx
-        indent, content = tokens[idx]
-        if content.startswith("- "):
-            items: list[Any] = []
-            while idx < len(tokens):
-                ind, txt = tokens[idx]
-                if ind < base_indent or not txt.startswith("- "):
-                    break
-                item_raw = txt[2:].strip()
-                if ":" in item_raw and not item_raw.startswith(('"', "'", "{", "[")):
-                    first_k, first_v = item_raw.split(":", 1)
-                    obj: dict[str, Any] = {first_k.strip(): _parse_yaml_scalar(first_v)}
-                    idx += 1
-                    item_indent = ind + 2
-                    while idx < len(tokens) and tokens[idx][0] >= item_indent and not tokens[idx][1].startswith("- "):
-                        sub_ind, sub_txt = tokens[idx]
-                        if ":" not in sub_txt:
-                            raise ValueError(f"Unsupported YAML line in list item: {sub_txt!r}")
-                        sk, sv = sub_txt.split(":", 1)
-                        if sv.strip():
-                            obj[sk.strip()] = _parse_yaml_scalar(sv)
-                            idx += 1
-                        else:
-                            nested, idx = parse_block(idx + 1, sub_ind + 2)
-                            obj[sk.strip()] = nested
-                    items.append(obj)
-                else:
-                    items.append(_parse_yaml_scalar(item_raw))
-                    idx += 1
-            return items, idx
-
-        mapping: dict[str, Any] = {}
-        while idx < len(tokens):
-            ind, txt = tokens[idx]
-            if ind < base_indent or txt.startswith("- "):
-                break
-            if ":" not in txt:
-                raise ValueError(f"Unsupported YAML mapping line: {txt!r}")
-            key, val_raw = txt.split(":", 1)
-            key = key.strip()
-            if val_raw.strip():
-                mapping[key] = _parse_yaml_scalar(val_raw)
-                idx += 1
-            else:
-                idx += 1
-                if idx < len(tokens) and tokens[idx][0] > ind:
-                    nested, idx = parse_block(idx, tokens[idx][0])
-                    mapping[key] = nested
-                else:
-                    mapping[key] = {}
-        return mapping, idx
-
-    parsed, _ = parse_block(0, tokens[0][0] if tokens else 0)
-    if not isinstance(parsed, dict):
-        raise ValueError("Top-level YAML must be a mapping")
-    return parsed
-
-
-def _format_yaml_scalar(val: Any) -> str:
-    """Format scalar YAML value cleanly."""
-    if val is None:
-        return "null"
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, (int, float)):
-        return repr(val)
-    s = str(val)
-    return json.dumps(s)
-
-
-def _fallback_yaml_dump(obj: Mapping[str, Any], indent: int = 0) -> str:
-    """Serialize mapping to clean YAML text without PyYAML."""
-    lines: list[str] = []
-    pad = " " * indent
-    for key, val in obj.items():
-        if isinstance(val, Mapping):
-            if not val:
-                lines.append(f"{pad}{key}: {{}}")
-            else:
-                lines.append(f"{pad}{key}:")
-                lines.append(_fallback_yaml_dump(val, indent + 2).rstrip("\n"))
-        elif isinstance(val, list):
-            if not val:
-                lines.append(f"{pad}{key}: []")
-            else:
-                lines.append(f"{pad}{key}:")
-                for item in val:
-                    if isinstance(item, Mapping):
-                        items_kv = list(item.items())
-                        first_k, first_v = items_kv[0]
-                        lines.append(f"{pad}  - {first_k}: {_format_yaml_scalar(first_v)}")
-                        for sk, sv in items_kv[1:]:
-                            lines.append(f"{pad}    {sk}: {_format_yaml_scalar(sv)}")
-                    else:
-                        lines.append(f"{pad}  - {_format_yaml_scalar(item)}")
-        else:
-            lines.append(f"{pad}{key}: {_format_yaml_scalar(val)}")
-    return "\n".join(lines) + "\n"
-
-
-def load_yaml_dict(text: str) -> dict[str, Any]:
-    """Parse YAML text into a dictionary using PyYAML or stdlib fallback."""
-    if yaml is not None:
-        data = yaml.safe_load(text)
-    else:
-        data = _fallback_yaml_load(text)
-    if not isinstance(data, dict):
-        raise ValueError("YAML config top-level must be a mapping")
-    return data
-
-
-def dump_yaml_dict(data: Mapping[str, Any]) -> str:
-    """Dump dictionary to YAML string using PyYAML or stdlib fallback."""
-    if yaml is not None:
-        return str(yaml.safe_dump(dict(data), sort_keys=False))
-    return _fallback_yaml_dump(data)
 
 
 def validate_recipe_config(path: Path, data: Mapping[str, Any]) -> None:
@@ -392,9 +252,29 @@ def decode_job_spec(b64_text: str) -> JobSpec:
     return JobSpec.from_dict(json.loads(raw.decode("utf-8")))
 
 
+def normalize_gpu(gpu: str | None, *, provider: str) -> str | None:
+    """Validate and normalize provider-specific GPU/flavor identifiers."""
+    if gpu is None:
+        return None
+    raw = str(gpu).strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    if provider == "modal":
+        mapped = MODAL_GPU_MAP.get(low)
+        if mapped is None:
+            raise SchemaError(f"Unsupported Modal GPU {gpu!r}; allowed: {sorted(MODAL_GPU_MAP.values())}")
+        return mapped
+    if provider == "hf_jobs":
+        if low not in HF_JOBS_VALID_FLAVORS:
+            raise SchemaError(f"Unsupported hf_jobs flavor {gpu!r}; allowed: {sorted(HF_JOBS_VALID_FLAVORS)}")
+        return low
+    raise SchemaError(f"Unknown provider {provider!r} for GPU normalization")
+
+
 def resolve_image_tag(gpu: str | None) -> str:
     """Map GPU family to pinned Halo 1.3.1 image."""
-    if gpu in {"B200", "rtx-pro-6000"}:
+    if gpu and gpu.lower().startswith(("b200", "b300", "rtx-pro-6000")):
         return BLACKWELL_IMAGE
     return HOPPER_IMAGE
 
@@ -422,6 +302,12 @@ def render_config(
             data["model_revision"] = p.revision
         if "assistant_message_template" in data:
             data["assistant_message_template"] = p.assistant_message_template
+        for k, v in PRESET_TRAIN_OVERRIDES.get(preset, {}).items():
+            if k == "lora_target_modules" and not data.get("use_peft"):
+                continue
+            if k == "packing" and "packing" not in data:
+                continue
+            data[k] = v
     if dataset is not None:
         data["dataset"] = [dataset]
     data["output_dir"] = f"/outputs/runs/{output_job_id}/ckpt"
@@ -439,22 +325,23 @@ def build_overrides(
     save_every_min: int | None = None,
     probe_json_path: Path | None = None,
 ) -> tuple[str, ...]:
-    """Assemble validated scalar Halo CLI overrides."""
-    cleaned: list[str] = []
+    """Assemble deduplicated scalar Halo CLI overrides."""
+    ordered: dict[str, str] = {}
     for item in user_overrides:
         if "=" not in item:
             raise SchemaError(f"Override must be key=value, got {item!r}")
-        cleaned.append(item)
-    cleaned.append(f"output_dir=/outputs/runs/{output_job_id}/ckpt")
-    cleaned.append("report_to=none")
-    if gpu == "rtx-pro-6000":
-        cleaned.append("attn_implementation=sdpa")
+        k, v = item.split("=", 1)
+        ordered[k.strip()] = v
+    ordered["output_dir"] = f"/outputs/runs/{output_job_id}/ckpt"
+    ordered["report_to"] = "none"
+    if gpu and gpu.lower().startswith("rtx-pro-6000"):
+        ordered["attn_implementation"] = "sdpa"
     if save_every_min is not None and probe_json_path is not None:
         probe_data = json.loads(probe_json_path.read_text(encoding="utf-8"))
         sps = float((probe_data.get("recommended") or {}).get("steps_per_sec") or 0.0)
         if sps > 0:
-            cleaned.append(f"save_steps={compute_save_steps(sps, save_every_min)}")
-    return tuple(cleaned)
+            ordered["save_steps"] = str(compute_save_steps(sps, save_every_min))
+    return tuple(f"{k}={v}" for k, v in ordered.items())
 
 
 def median_of_five(values: Sequence[float]) -> float | None:
@@ -590,11 +477,15 @@ def _sample_peak_vram_mib() -> tuple[int | None, int | None]:
 
 
 def _run_probe(spec: JobSpec, paths: Any, hb: HeartbeatWriter | None) -> int:
-    """Execute sizing probe grid rows and write probe.json."""
+    """Execute sizing probe grid rows with live VRAM sampling and steady-state throughput measurement."""
     rows: list[dict[str, Any]] = []
     cfg_data = load_yaml_dict(spec.config_text or "{}")
     max_len = int(cfg_data.get("max_length") or 2048)
     grid = spec.probe_grid or ((4, 4, True),)
+    method = spec.method or "sft"
+    needs_sdpa = (spec.gpu or "").lower().startswith("rtx-pro-6000") or cfg_data.get("attn_implementation") == "sdpa"
+    probe_cwd = "/workspace" if Path("/workspace").exists() else str(_REPO_ROOT)
+    child_env = {**os.environ, **{str(k): str(v) for k, v in spec.env.items()}}
     if hb is not None:
         hb.set_phase("train", budget_sec=PHASE_BUDGET_SEC["train"])
     for idx, (bsz, gacc, pack) in enumerate(grid):
@@ -603,22 +494,75 @@ def _run_probe(spec: JobSpec, paths: Any, hb: HeartbeatWriter | None) -> int:
         cmd = [
             "halo",
             "launch",
-            spec.method or "sft",
+            method,
             str(paths.resolved_config),
             f"--max_steps={spec.probe_steps}",
             f"--per_device_train_batch_size={bsz}",
             f"--gradient_accumulation_steps={gacc}",
-            f"--packing={'true' if pack else 'false'}",
-            "--save_strategy=no",
-            "--eval_strategy=no",
-            f"--output_dir={row_out}",
-            "--report_to=none",
         ]
+        if method == "sft":
+            cmd.append(f"--packing={'true' if pack else 'false'}")
+        if needs_sdpa:
+            cmd.append("--attn_implementation=sdpa")
+        cmd.extend(
+            [
+                "--save_strategy=no",
+                "--eval_strategy=no",
+                f"--output_dir={row_out}",
+                "--report_to=none",
+            ]
+        )
+
+        step_times: list[tuple[int, float]] = []
+        tail_lines: deque[str] = deque(maxlen=40)
+        peak_vram: list[int | None] = [None, None]
+        stop_vram = threading.Event()
+
+        def _poll_vram() -> None:
+            while not stop_vram.is_set():
+                used, total = _sample_peak_vram_mib()
+                if used is not None:
+                    if peak_vram[0] is None or used > peak_vram[0]:
+                        peak_vram[0] = used
+                if total is not None and peak_vram[1] is None:
+                    peak_vram[1] = total
+                stop_vram.wait(0.5)
+
         t_row = time.monotonic()
-        proc = subprocess.run(cmd, cwd="/workspace" if Path("/workspace").exists() else str(_REPO_ROOT), capture_output=True, text=True, check=False)
+        proc = subprocess.Popen(
+            cmd,
+            cwd=probe_cwd,
+            env=child_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        vram_thread = threading.Thread(target=_poll_vram, daemon=True)
+        vram_thread.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                tail_lines.append(line.rstrip("\n"))
+                step, _, _ = scrape_log_metrics(line)
+                if step is not None:
+                    step_times.append((step, time.monotonic()))
+            rc_row = proc.wait()
+        finally:
+            stop_vram.set()
+            vram_thread.join(timeout=2.0)
+
         elapsed = max(1e-3, time.monotonic() - t_row)
-        peak_mib, total_mib = _sample_peak_vram_mib()
-        sec_per_step = elapsed / max(1, spec.probe_steps)
+        peak_mib, total_mib = peak_vram[0], peak_vram[1]
+        if peak_mib is None:
+            peak_mib, total_mib = _sample_peak_vram_mib()
+
+        if len(step_times) >= 2 and step_times[-1][0] > step_times[0][0]:
+            step_span = step_times[-1][0] - step_times[0][0]
+            time_span = max(1e-3, step_times[-1][1] - step_times[0][1])
+            sec_per_step = time_span / step_span
+        else:
+            sec_per_step = elapsed / max(1, spec.probe_steps)
+
         toks_step = (bsz * gacc * max_len) if pack else None
         toks_sec = (toks_step / sec_per_step) if toks_step is not None else None
         usd_mtok = (
@@ -631,8 +575,8 @@ def _run_probe(spec: JobSpec, paths: Any, hb: HeartbeatWriter | None) -> int:
                 "batch_size": bsz,
                 "grad_accum": gacc,
                 "packing": pack,
-                "ok": proc.returncode == 0,
-                "error": None if proc.returncode == 0 else "\n".join(proc.stderr.splitlines()[-20:]),
+                "ok": rc_row == 0,
+                "error": None if rc_row == 0 else "\n".join(list(tail_lines)[-20:]),
                 "sec_per_step": round(sec_per_step, 4),
                 "steps_per_sec": round(1.0 / sec_per_step, 4),
                 "tokens_per_step_est": toks_step,
@@ -654,7 +598,17 @@ def _run_probe(spec: JobSpec, paths: Any, hb: HeartbeatWriter | None) -> int:
             or r["peak_vram_mib"] <= 0.9 * r["total_vram_mib"]
         )
     ]
-    rec = max(ok_rows, key=lambda r: float(r["tokens_per_sec_est"] or 0.0)) if ok_rows else None
+    rec = (
+        max(
+            ok_rows,
+            key=lambda r: (
+                float(r["tokens_per_sec_est"] or 0.0),
+                float(r["steps_per_sec"]) * int(r["batch_size"]) * int(r["grad_accum"]),
+            ),
+        )
+        if ok_rows
+        else None
+    )
     atomic_write_json(
         paths.run_dir / "probe.json",
         {
@@ -697,6 +651,7 @@ def supervise(
     if phase_budgets:
         budgets.update(phase_budgets)
     paths = run_paths(outputs_root, spec.job_id)
+    ckpt_paths = run_paths(outputs_root, spec.output_job_id or spec.job_id)
     if paths.heartbeat.exists():
         sys.stderr.write(f"Refusing existing heartbeat at {paths.heartbeat}\n")
         return 2
@@ -705,6 +660,9 @@ def supervise(
         probe_write = paths.run_dir / ".write_check"
         probe_write.write_text("ok", encoding="utf-8")
         probe_write.unlink()
+        (outputs_root / "tmp").mkdir(parents=True, exist_ok=True)
+        (outputs_root / "hf").mkdir(parents=True, exist_ok=True)
+        (outputs_root / "hf" / "datasets").mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         sys.stderr.write(f"Run dir not writable ({paths.run_dir}): {exc}\n")
         return 2
@@ -729,6 +687,7 @@ def supervise(
     last_lines: deque[str] = deque(maxlen=50)
     loss_hist: deque[float] = deque(maxlen=5)
     grad_hist: deque[float] = deque(maxlen=5)
+    last_train_tokens: list[int | None] = [None]
     last_archive_time = t_start
     last_archived_name: str | None = None
 
@@ -765,9 +724,16 @@ def supervise(
         else:
             cmd = list(spec.child_argv)
 
+        child_env = {**os.environ, **{str(k): str(v) for k, v in spec.env.items()}}
+        child_env.setdefault("TMPDIR", str(outputs_root / "tmp"))
+        child_env.setdefault("HF_HOME", str(outputs_root / "hf"))
+        child_env.setdefault("HF_DATASETS_CACHE", str(outputs_root / "hf" / "datasets"))
+        child_env.setdefault("HALO_DATA_ROOT", str(outputs_root))
+
         proc = subprocess.Popen(
             cmd,
             cwd="/workspace" if Path("/workspace").exists() else str(_REPO_ROOT),
+            env=child_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -783,6 +749,9 @@ def supervise(
                     log_f.flush()
                     sys.stderr.write(line)
                     last_lines.append(line.rstrip("\n"))
+                    tok_m = _TRAIN_TOKENS_RE.search(line)
+                    if tok_m:
+                        last_train_tokens[0] = int(tok_m.group(1))
                     if hb is not None:
                         hb.touch()
                         step, loss, grad = scrape_log_metrics(line)
@@ -807,7 +776,7 @@ def supervise(
         reader_thread.start()
 
         prev_sig = _dir_sig(paths.run_dir)
-        hf_home = Path(os.environ.get("HF_HOME", str(outputs_root / "hf")))
+        hf_home = Path(child_env["HF_HOME"])
         prev_hf_sig = _dir_sig(hf_home)
         deadline_sec = max(1.0, float(spec.timeout_min) * 60.0 - deadline_margin_sec)
 
@@ -822,7 +791,7 @@ def supervise(
                 if hb is not None:
                     hb.touch()
 
-            latest_ckpt = find_latest_complete_checkpoint(paths.output_dir)
+            latest_ckpt = find_latest_complete_checkpoint(ckpt_paths.output_dir)
             if latest_ckpt is not None:
                 st_file = latest_ckpt / "trainer_state.json"
                 if hb is not None:
@@ -831,7 +800,7 @@ def supervise(
                     now_mono - last_archive_time >= spec.archive_interval_sec
                     and latest_ckpt.name != last_archived_name
                 ):
-                    archived = snapshot_30m_archive(latest_ckpt, paths.ckpt_archive_dir)
+                    archived = snapshot_30m_archive(latest_ckpt, ckpt_paths.ckpt_archive_dir)
                     if archived is not None:
                         last_archived_name = latest_ckpt.name
                         last_archive_time = now_mono
@@ -884,15 +853,21 @@ def supervise(
             with paths.spend_log.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
 
-        ckpts = sorted(p.name for p in paths.output_dir.iterdir()) if paths.output_dir.exists() else []
-        archives = sorted(p.name for p in paths.ckpt_archive_dir.iterdir()) if paths.ckpt_archive_dir.exists() else []
+        ckpts = sorted(p.name for p in ckpt_paths.output_dir.iterdir()) if ckpt_paths.output_dir.exists() else []
+        archives = (
+            sorted(p.name for p in ckpt_paths.ckpt_archive_dir.iterdir())
+            if ckpt_paths.ckpt_archive_dir.exists()
+            else []
+        )
         atomic_write_json(
             paths.final_status,
             {
                 "job_id": spec.job_id,
+                "output_job_id": ckpt_paths.output_dir.parent.name,
                 "rc": rc,
                 "reason": reason,
                 "wall_sec": wall,
+                "train_tokens": last_train_tokens[0],
                 "checkpoints": ckpts,
                 "archives_30m": archives,
                 "last_lines": list(last_lines),
@@ -1016,31 +991,57 @@ def build_hf_jobs_command(
     *,
     bucket: str,
     secrets: Sequence[str] = (),
+    scheduling_timeout: str = "30m",
+    detach: bool = True,
     dry_run: bool = False,
 ) -> list[str]:
     """Assemble verified `hf jobs run` command line."""
+    _ = dry_run  # dry-run is handled by launch_gpu CLI rather than emitting `hf jobs run --dry-run`
+    if spec.kind == "prewarm" and spec.gpu is None:
+        flavor = "cpu-upgrade"
+    elif spec.gpu is not None:
+        flavor = normalize_gpu(spec.gpu, provider="hf_jobs") or "h200"
+    else:
+        flavor = "cpu-upgrade"
+
     cmd = [
         "hf",
         "jobs",
         "run",
-        "--dry-run" if dry_run else "--detach",
-        "--name",
-        spec.job_id,
-        "--flavor",
-        spec.gpu or "h200",
-        "--timeout",
-        f"{spec.timeout_min}m",
-        "--secrets",
-        "HF_TOKEN",
     ]
+    if detach:
+        cmd.append("--detach")
+    cmd.extend(
+        [
+            "--name",
+            spec.job_id,
+            "--flavor",
+            flavor,
+            "--timeout",
+            f"{spec.timeout_min}m",
+            "--scheduling-timeout",
+            scheduling_timeout,
+            "--secrets",
+            "HF_TOKEN",
+        ]
+    )
+    seen_secrets = {"HF_TOKEN"}
     for sec in secrets:
-        cmd.extend(["--secrets", sec])
+        if sec and sec not in seen_secrets:
+            seen_secrets.add(sec)
+            cmd.extend(["--secrets", sec])
     cmd.extend(
         [
             "-e",
             "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
             "-e",
             "HF_HOME=/outputs/hf",
+            "-e",
+            "HF_DATASETS_CACHE=/outputs/hf/datasets",
+            "-e",
+            "TMPDIR=/outputs/tmp",
+            "-e",
+            "HALO_DATA_ROOT=/outputs",
             "-e",
             f"EXP_ALIGN_IMAGE_TAG={spec.image_tag}",
             "-e",
@@ -1059,6 +1060,17 @@ def build_hf_jobs_command(
     return cmd
 
 
+def _parse_modal_secrets(raw: str | None) -> list[Any]:
+    """Build Modal Secret handles from comma-separated secret names."""
+    if modal is None:
+        return []
+    if raw is None:
+        names = ["huggingface-secret"]
+    else:
+        names = [s.strip() for s in raw.split(",") if s.strip() and s.strip().lower() != "none"]
+    return [modal.Secret.from_name(name) for name in names]
+
+
 if modal is not None:  # pragma: no cover - active only inside Modal environments
     modal_app = modal.App(os.environ.get("EXP_ALIGN_MODAL_APP", "exp-align"))
     volume = modal.Volume.from_name(
@@ -1066,73 +1078,112 @@ if modal is not None:  # pragma: no cover - active only inside Modal environment
         create_if_missing=True,
         version=2,
     )
+    _MODAL_TARGET = os.environ.get("EXP_ALIGN_MODAL_TARGET", "hopper").strip().lower()
+    _MODAL_TIMEOUT_SEC = max(600, min(86400, int(os.environ.get("EXP_ALIGN_MODAL_TIMEOUT_SEC", str(6 * 3600)))))
+    _MODAL_SECRETS = _parse_modal_secrets(os.environ.get("EXP_ALIGN_MODAL_SECRETS"))
+    _LOCAL_IGNORES = ["**/__pycache__", "**/*.pyc", "**/.DS_Store", "**/*.egg-info"]
+
+    def _attach_local(img: Any, tag: str) -> Any:
+        configured = img.env(
+            {
+                "PYTHONPATH": "/workspace",
+                "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+                "HF_HOME": "/outputs/hf",
+                "HF_DATASETS_CACHE": "/outputs/hf/datasets",
+                "TMPDIR": "/outputs/tmp",
+                "HALO_DATA_ROOT": "/outputs",
+                "EXP_ALIGN_IMAGE_TAG": tag,
+            }
+        )
+        local_pkg = _REPO_ROOT / "exp_align"
+        if local_pkg.is_dir():
+            configured = configured.add_local_dir(str(local_pkg), remote_path="/workspace/exp_align", ignore=_LOCAL_IGNORES)
+        return configured
 
     def _modal_image(tag: str) -> Any:
-        return (
-            modal.Image.from_registry(tag)
-            .entrypoint([])
-            .env(
-                {
-                    "PYTHONPATH": "/workspace",
-                    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
-                    "HF_HOME": "/outputs/hf",
-                    "HF_DATASETS_CACHE": "/outputs/hf/datasets",
-                    "TMPDIR": "/outputs/tmp",
-                    "HALO_DATA_ROOT": "/outputs",
-                    "EXP_ALIGN_IMAGE_TAG": tag,
-                }
-            )
-            .add_local_dir(str(_REPO_ROOT / "exp_align"), remote_path="/workspace/exp_align")
+        return _attach_local(modal.Image.from_registry(tag).entrypoint([]), tag)
+
+    _IMAGE_CPU = _attach_local(
+        modal.Image.debian_slim(python_version="3.12").pip_install("huggingface_hub[hf_xet]", "hf_transfer"),
+        "python:3.12-slim",
+    )
+
+    _DISPATCH_FNS: dict[str | None, Any] = {}
+
+    if _MODAL_TARGET in {"hopper", "all"}:
+        _IMAGE_HOPPER = _modal_image(HOPPER_IMAGE)
+
+        @modal_app.function(
+            image=_IMAGE_HOPPER,
+            gpu="H200",
+            volumes={"/outputs": volume},
+            secrets=_MODAL_SECRETS,
+            timeout=_MODAL_TIMEOUT_SEC,
+            retries=0,
+            startup_timeout=1200,
         )
+        def job_h200(job_spec_b64: str) -> int:
+            return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
+
+        @modal_app.function(
+            image=_IMAGE_HOPPER,
+            gpu="H100",
+            volumes={"/outputs": volume},
+            secrets=_MODAL_SECRETS,
+            timeout=_MODAL_TIMEOUT_SEC,
+            retries=0,
+            startup_timeout=1200,
+        )
+        def job_h100(job_spec_b64: str) -> int:
+            return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
+
+        _DISPATCH_FNS["H200"] = job_h200
+        _DISPATCH_FNS["H100"] = job_h100
+
+    if _MODAL_TARGET in {"blackwell", "all"}:
+        _IMAGE_BLACKWELL = _modal_image(BLACKWELL_IMAGE)
+
+        @modal_app.function(
+            image=_IMAGE_BLACKWELL,
+            gpu="B200",
+            volumes={"/outputs": volume},
+            secrets=_MODAL_SECRETS,
+            timeout=_MODAL_TIMEOUT_SEC,
+            retries=0,
+            startup_timeout=1200,
+        )
+        def job_b200(job_spec_b64: str) -> int:
+            return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
+
+        _DISPATCH_FNS["B200"] = job_b200
 
     @modal_app.function(
-        image=_modal_image(BLACKWELL_IMAGE),
-        gpu="B200",
+        image=_IMAGE_CPU,
         volumes={"/outputs": volume},
-        timeout=6 * 3600,
-        retries=0,
-        startup_timeout=600,
-    )
-    def job_b200(job_spec_b64: str) -> int:
-        return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
-
-    @modal_app.function(
-        image=_modal_image(HOPPER_IMAGE),
-        gpu="H200",
-        volumes={"/outputs": volume},
-        timeout=6 * 3600,
-        retries=0,
-        startup_timeout=600,
-    )
-    def job_h200(job_spec_b64: str) -> int:
-        return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
-
-    @modal_app.function(
-        image=_modal_image(HOPPER_IMAGE),
-        gpu="H100",
-        volumes={"/outputs": volume},
-        timeout=6 * 3600,
-        retries=0,
-        startup_timeout=600,
-    )
-    def job_h100(job_spec_b64: str) -> int:
-        return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
-
-    @modal_app.function(
-        image=_modal_image(HOPPER_IMAGE),
-        volumes={"/outputs": volume},
-        timeout=12 * 3600,
+        secrets=_MODAL_SECRETS,
+        timeout=max(_MODAL_TIMEOUT_SEC, 6 * 3600),
         retries=0,
         startup_timeout=600,
     )
     def job_cpu(job_spec_b64: str) -> int:
         return supervise(decode_job_spec(job_spec_b64), commit=volume.commit)
 
+    _DISPATCH_FNS[None] = job_cpu
+
     @modal_app.local_entrypoint()
-    def modal_entry(job_spec_b64: str) -> None:
+    def modal_entry(job_spec_b64: str, detach: bool = True) -> None:
         spec = decode_job_spec(job_spec_b64)
-        dispatch = {"B200": job_b200, "H200": job_h200, "H100": job_h100, None: job_cpu}
-        fn = dispatch.get(spec.gpu, job_cpu)
+        gpu_key = normalize_gpu(spec.gpu, provider="modal")
+        fn = _DISPATCH_FNS.get(gpu_key)
+        if fn is None:
+            raise ValueError(
+                f"Modal function for gpu={gpu_key!r} is not registered under EXP_ALIGN_MODAL_TARGET={_MODAL_TARGET!r}"
+            )
+        if detach:
+            call = fn.spawn(job_spec_b64)
+            sys.stdout.write(json.dumps({"modal_call_id": call.object_id, "job_id": spec.job_id}) + "\n")
+            sys.stdout.flush()
+            return
         raise SystemExit(fn.remote(job_spec_b64))
 
 
@@ -1282,7 +1333,210 @@ def self_test() -> dict[str, Any]:
         run_hb_sync(bucket="u/b", job_id="t3-sync", local_path=sync_target, interval_sec=0.01, fetcher=_fake_fetch, max_cycles=5)
         assert json.loads(sync_target.read_text(encoding="utf-8"))["status"] == "completed"
 
+        # 5. GPU normalization & HF flavor validation
+        assert normalize_gpu("h200", provider="modal") == "H200"
+        assert normalize_gpu("B200", provider="modal") == "B200"
+        assert normalize_gpu("H200", provider="hf_jobs") == "h200"
+        assert resolve_image_tag("rtx-pro-6000x2") == BLACKWELL_IMAGE
+        assert resolve_image_tag("b200") == BLACKWELL_IMAGE
+        for bad_prov, bad_gpu in (("modal", "a10g"), ("hf_jobs", "H100"), ("hf_jobs", "B200")):
+            try:
+                normalize_gpu(bad_gpu, provider=bad_prov)
+                raise AssertionError(f"Expected SchemaError for {bad_prov}/{bad_gpu}")
+            except SchemaError:
+                pass
+
+        # 6. Deduplicated overrides (user report_to/output_dir overridden cleanly without duplicates)
+        ov = build_overrides(
+            ["report_to=wandb", "learning_rate=5e-5", "output_dir=/tmp/bad", "save_steps=999"],
+            output_job_id="t3-dedup",
+            gpu="rtx-pro-6000",
+        )
+        ov_keys = [x.split("=", 1)[0] for x in ov]
+        assert len(ov_keys) == len(set(ov_keys)), f"Duplicate keys in overrides: {ov}"
+        assert "report_to=none" in ov and "attn_implementation=sdpa" in ov
+
+        # 7. Multi-model preset config overrides (Gemma 4 & Ministral 3)
+        gemma_cfg = load_yaml_dict(
+            render_config(configs_dir / "qwen3-4b-mc-sft-lora.yaml", preset="gemma4-26b-a4b", output_job_id="t3-g4")
+        )
+        assert gemma_cfg["attn_implementation"] == "sdpa" and gemma_cfg["moe_balancing"] == "none"
+        min_cfg = load_yaml_dict(
+            render_config(configs_dir / "qwen3-4b-mc-sft-lora.yaml", preset="ministral3-8b", output_job_id="t3-m3")
+        )
+        assert min_cfg["use_liger_kernel"] is False and "language_model" in str(min_cfg["lora_target_modules"])
+        sd_min_cfg = load_yaml_dict(
+            render_config(configs_dir / "qwen3-4b-mc-self-distill.yaml", preset="ministral3-8b", output_job_id="t3-sd-m3")
+        )
+        assert "packing" not in sd_min_cfg
+
+        # 8. HF Jobs command defaults: prewarm uses cpu-upgrade, train normalizes H200 -> h200, includes scheduling-timeout
+        prw_spec = replace(ok_spec, job_id="t3-prw", kind="prewarm", method=None, gpu=None, env={"EXP_ALIGN_PRESET": "qwen3-4b"})
+        prw_cmd = build_hf_jobs_command(prw_spec, bucket="u/b", dry_run=True)
+        assert "--dry-run" not in prw_cmd and "--detach" in prw_cmd
+        assert prw_cmd[prw_cmd.index("--flavor") + 1] == "cpu-upgrade"
+        assert "--scheduling-timeout" in prw_cmd
+        tr_cmd = build_hf_jobs_command(replace(spec, gpu="H200"), bucket="u/b")
+        assert tr_cmd[tr_cmd.index("--flavor") + 1] == "h200"
+
+        # 9. supervise creates tmp/hf/hf_datasets, merges spec.env, and tracks resume output_job_id checkpoints
+        env_script = (
+            "import os, pathlib, sys; "
+            "assert os.environ.get('EXP_ALIGN_TEST_ENV') == 'yes_42'; "
+            "assert pathlib.Path(os.environ['TMPDIR']).is_dir(); "
+            "assert pathlib.Path(os.environ['HF_DATASETS_CACHE']).is_dir(); "
+            "ckpt = pathlib.Path('/tmp') if False else pathlib.Path(os.environ['HALO_DATA_ROOT']) / 'runs' / 't3-resume-base' / 'ckpt' / 'checkpoint-12'; "
+            "ckpt.mkdir(parents=True, exist_ok=True); "
+            "(ckpt / 'trainer_state.json').write_text('{\"global_step\": 12}', encoding='utf-8'); "
+            "print(\"{'loss': 0.4, 'step': 12}\"); print('total_tokens=12345')"
+        )
+        res_spec = replace(
+            ok_spec,
+            job_id="t3-resume-run2",
+            output_job_id="t3-resume-base",
+            env={"EXP_ALIGN_TEST_ENV": "yes_42"},
+            child_argv=(sys.executable, "-c", env_script),
+        )
+        assert supervise(res_spec, outputs_root=out_root, monitor_interval_sec=0.05, hb_interval_sec=0.05) == 0
+        fstat = json.loads((out_root / "runs" / "t3-resume-run2" / "final_status.json").read_text(encoding="utf-8"))
+        assert "checkpoint-12" in fstat["checkpoints"], fstat
+        assert fstat.get("train_tokens") == 12345, fstat
+
     return {"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": None, "wall_sec": 0.0}
+
+
+def _extract_provider_job_id(provider: str, text: str) -> str | None:
+    """Extract Modal App ID or HF Job ID from CLI stdout/stderr."""
+    if provider == "modal":
+        m = re.search(r"\b(ap-[A-Za-z0-9]+)\b", text)
+        return m.group(1) if m else None
+    m = re.search(r"\b([0-9a-f]{24})\b", text)
+    return m.group(1) if m else None
+
+
+def _execute_cloud_launch(
+    spec: JobSpec,
+    *,
+    t0: float,
+    volume: str = "halo-runs",
+    bucket: str | None = None,
+    modal_secrets: Sequence[str] = (),
+    hf_secrets: Sequence[str] = (),
+    scheduling_timeout: str = "30m",
+    detach: bool = True,
+    dry_run: bool = False,
+) -> int:
+    """Build and optionally execute a Modal or HF Jobs cloud launch command."""
+    b64 = encode_job_spec(spec)
+    if spec.provider == "hf_jobs":
+        cmd = build_hf_jobs_command(
+            spec,
+            bucket=bucket or "user/bucket",
+            secrets=hf_secrets,
+            scheduling_timeout=scheduling_timeout,
+            detach=detach,
+            dry_run=dry_run,
+        )
+        launch_env = dict(os.environ)
+        env_meta: dict[str, str] = {}
+    else:
+        cmd = ["modal", "run"]
+        if detach:
+            cmd.append("--detach")
+        cmd.extend(["exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", b64])
+        if not detach:
+            cmd.append("--no-detach")
+        modal_target = (
+            "cpu"
+            if spec.gpu is None
+            else ("blackwell" if spec.image_tag == BLACKWELL_IMAGE else "hopper")
+        )
+        sec_str = ",".join(s.strip() for s in modal_secrets if s.strip()) if modal_secrets else "huggingface-secret"
+        env_meta = {
+            "MODAL_IMAGE_BUILDER_VERSION": "2025.06",
+            "EXP_ALIGN_MODAL_VOLUME": volume,
+            "EXP_ALIGN_MODAL_TARGET": modal_target,
+            "EXP_ALIGN_MODAL_TIMEOUT_SEC": str(max(600, int(spec.timeout_min) * 60 + 300)),
+            "EXP_ALIGN_MODAL_SECRETS": sec_str,
+        }
+        launch_env = {**os.environ, **env_meta}
+
+    if dry_run:
+        w_cmd, hbs_cmd = format_watch_commands(
+            provider=spec.provider,
+            job_id=spec.job_id,
+            provider_job_id="DRY_RUN",
+            watchdog_dir=_REPO_ROOT.parent / "watchdog",
+            local_state_dir=_REPO_ROOT.parent / "data_artifacts" / "launches",
+            volume=volume,
+            bucket=bucket or "user/bucket",
+            max_spend_usd=spec.max_spend_usd,
+        )
+        emit_final_json(
+            {
+                "tool": "launch_gpu",
+                "ok": True,
+                "exit_code": 0,
+                "job_id": spec.job_id,
+                "output_job_id": spec.output_job_id,
+                "provider": spec.provider,
+                "kind": spec.kind,
+                "provider_job_id": "DRY_RUN",
+                "run_dir": f"/outputs/runs/{spec.job_id}",
+                "heartbeat_volume_path" if spec.provider == "modal" else "heartbeat_bucket_path": f"/runs/{spec.job_id}/heartbeat.json",
+                "watch_cmd": w_cmd,
+                "hb_sync_cmd": hbs_cmd,
+                "dry_run": True,
+                "env": env_meta,
+                "command": cmd,
+                "wall_sec": round(time.monotonic() - t0, 4),
+            }
+        )
+        return 0
+
+    cli_bin = "hf" if spec.provider == "hf_jobs" else "modal"
+    if not shutil.which(cli_bin):
+        sys.stderr.write(f"Missing required CLI '{cli_bin}' on PATH.\n")
+        return 2
+
+    proc = subprocess.run(cmd, cwd=str(_REPO_ROOT), env=launch_env, capture_output=True, text=True, check=False)
+    if proc.stdout:
+        sys.stderr.write(proc.stdout)
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    provider_job_id = _extract_provider_job_id(spec.provider, combined) or "UNKNOWN"
+    w_cmd, hbs_cmd = format_watch_commands(
+        provider=spec.provider,
+        job_id=spec.job_id,
+        provider_job_id=provider_job_id,
+        watchdog_dir=_REPO_ROOT.parent / "watchdog",
+        local_state_dir=_REPO_ROOT.parent / "data_artifacts" / "launches",
+        volume=volume,
+        bucket=bucket or "user/bucket",
+        max_spend_usd=spec.max_spend_usd,
+    )
+    emit_final_json(
+        {
+            "tool": "launch_gpu",
+            "ok": proc.returncode == 0,
+            "exit_code": proc.returncode,
+            "job_id": spec.job_id,
+            "output_job_id": spec.output_job_id,
+            "provider": spec.provider,
+            "kind": spec.kind,
+            "provider_job_id": provider_job_id,
+            "run_dir": f"/outputs/runs/{spec.job_id}",
+            "heartbeat_volume_path" if spec.provider == "modal" else "heartbeat_bucket_path": f"/runs/{spec.job_id}/heartbeat.json",
+            "watch_cmd": w_cmd,
+            "hb_sync_cmd": hbs_cmd,
+            "dry_run": False,
+            "env": env_meta,
+            "command": cmd,
+            "wall_sec": round(time.monotonic() - t0, 4),
+        }
+    )
+    return proc.returncode
 
 
 def _main(argv: Sequence[str]) -> int:
@@ -1304,6 +1558,9 @@ def _main(argv: Sequence[str]) -> int:
     prw.add_argument("--provider", choices=("modal", "hf_jobs"), default="modal")
     prw.add_argument("--job-id", default=f"prewarm-{time.strftime('%Y%m%d-%H%M')}")
     prw.add_argument("--preset", default="qwen3-4b")
+    prw.add_argument("--modal-secret", action="append", default=[])
+    prw.add_argument("--scheduling-timeout", default="30m")
+    prw.add_argument("--no-detach", action="store_true")
     prw.add_argument("--volume", default="halo-runs")
     prw.add_argument("--bucket")
     prw.add_argument("--dry-run", action="store_true")
@@ -1321,6 +1578,9 @@ def _main(argv: Sequence[str]) -> int:
     prb.add_argument("--preset")
     prb.add_argument("--usd-per-hour", type=float)
     prb.add_argument("--max-spend-usd", type=float)
+    prb.add_argument("--modal-secret", action="append", default=[])
+    prb.add_argument("--scheduling-timeout", default="30m")
+    prb.add_argument("--no-detach", action="store_true")
     prb.add_argument("--volume", default="halo-runs")
     prb.add_argument("--bucket")
     prb.add_argument("--dry-run", action="store_true")
@@ -1335,6 +1595,8 @@ def _main(argv: Sequence[str]) -> int:
     rn.add_argument("--arg", action="append", default=[])
     rn.add_argument("--modal-secret", action="append", default=[])
     rn.add_argument("--hf-secret", action="append", default=[])
+    rn.add_argument("--scheduling-timeout", default="30m")
+    rn.add_argument("--no-detach", action="store_true")
     rn.add_argument("--max-spend-usd", type=float)
     rn.add_argument("--volume", default="halo-runs")
     rn.add_argument("--bucket")
@@ -1355,6 +1617,9 @@ def _main(argv: Sequence[str]) -> int:
     tr.add_argument("--output-job-id")
     tr.add_argument("--usd-per-hour", type=float)
     tr.add_argument("--max-spend-usd", type=float)
+    tr.add_argument("--modal-secret", action="append", default=[])
+    tr.add_argument("--scheduling-timeout", default="30m")
+    tr.add_argument("--no-detach", action="store_true")
     tr.add_argument("--volume", default="halo-runs")
     tr.add_argument("--bucket")
     tr.add_argument("--dry-run", action="store_true")
@@ -1425,9 +1690,16 @@ def _main(argv: Sequence[str]) -> int:
         )
         return 0
 
+    if not re.fullmatch(JOB_ID_PATTERN, args.job_id):
+        sys.stderr.write(f"Invalid job_id: {args.job_id}\n")
+        return 2
+
     if args.cmd == "prewarm":
         if args.preset not in MODEL_PRESETS:
             sys.stderr.write(f"Unknown preset: {args.preset}\n")
+            return 2
+        if args.provider == "hf_jobs" and not args.bucket:
+            sys.stderr.write("--bucket is required on hf_jobs\n")
             return 2
         spec = JobSpec(
             job_id=args.job_id,
@@ -1449,26 +1721,28 @@ def _main(argv: Sequence[str]) -> int:
             git_sha="HEAD",
             image_tag=HOPPER_IMAGE,
         )
-        args_bucket = args.bucket or "user/bucket"
-        if args.dry_run:
-            cmd = (
-                build_hf_jobs_command(spec, bucket=args_bucket, dry_run=True)
-                if args.provider == "hf_jobs"
-                else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
-            )
-            emit_final_json({"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": args.job_id, "provider": args.provider, "kind": "prewarm", "dry_run": True, "command": cmd, "wall_sec": round(time.monotonic() - t0, 4)})
-            return 0
-        sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
-        return 3
+        return _execute_cloud_launch(
+            spec,
+            t0=t0,
+            volume=args.volume,
+            bucket=args.bucket,
+            modal_secrets=args.modal_secret,
+            scheduling_timeout=args.scheduling_timeout,
+            detach=not args.no_detach,
+            dry_run=args.dry_run,
+        )
 
-    if not re.fullmatch(JOB_ID_PATTERN, args.job_id):
-        sys.stderr.write(f"Invalid job_id: {args.job_id}\n")
-        return 2
     if args.provider == "hf_jobs" and args.timeout_min < 60:
         sys.stderr.write("--timeout-min must be >= 60 on hf_jobs\n")
         return 2
     if args.provider == "hf_jobs" and not args.bucket:
         sys.stderr.write("--bucket is required on hf_jobs\n")
+        return 2
+
+    try:
+        norm_gpu = normalize_gpu(args.gpu, provider=args.provider)
+    except SchemaError as exc:
+        sys.stderr.write(f"Invalid GPU/flavor: {exc}\n")
         return 2
 
     if args.cmd == "run":
@@ -1483,7 +1757,7 @@ def _main(argv: Sequence[str]) -> int:
             child_argv=child_argv,
             heartbeat_mode="child",
             output_job_id=args.job_id,
-            gpu=args.gpu,
+            gpu=norm_gpu,
             timeout_min=args.timeout_min,
             usd_per_hour=None,
             max_spend_usd=args.max_spend_usd,
@@ -1491,18 +1765,19 @@ def _main(argv: Sequence[str]) -> int:
             probe_steps=0,
             env={},
             git_sha="HEAD",
-            image_tag=resolve_image_tag(args.gpu),
+            image_tag=resolve_image_tag(norm_gpu),
         )
-        if args.dry_run:
-            cmd = (
-                build_hf_jobs_command(spec, bucket=args.bucket or "user/bucket", secrets=args.hf_secret, dry_run=True)
-                if args.provider == "hf_jobs"
-                else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
-            )
-            emit_final_json({"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": args.job_id, "provider": args.provider, "kind": "script", "dry_run": True, "command": cmd, "wall_sec": round(time.monotonic() - t0, 4)})
-            return 0
-        sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
-        return 3
+        return _execute_cloud_launch(
+            spec,
+            t0=t0,
+            volume=args.volume,
+            bucket=args.bucket,
+            modal_secrets=args.modal_secret,
+            hf_secrets=args.hf_secret,
+            scheduling_timeout=args.scheduling_timeout,
+            detach=not args.no_detach,
+            dry_run=args.dry_run,
+        )
 
     if args.cmd == "probe":
         rendered_probe = render_config(args.config, preset=args.preset, dataset=args.dataset, output_job_id=args.job_id)
@@ -1517,7 +1792,7 @@ def _main(argv: Sequence[str]) -> int:
             child_argv=(),
             heartbeat_mode="supervisor",
             output_job_id=args.job_id,
-            gpu=args.gpu,
+            gpu=norm_gpu,
             timeout_min=args.timeout_min,
             usd_per_hour=args.usd_per_hour,
             max_spend_usd=args.max_spend_usd,
@@ -1525,20 +1800,20 @@ def _main(argv: Sequence[str]) -> int:
             probe_steps=args.steps,
             env={},
             git_sha="HEAD",
-            image_tag=resolve_image_tag(args.gpu),
+            image_tag=resolve_image_tag(norm_gpu),
         )
-        if args.dry_run:
-            cmd = (
-                build_hf_jobs_command(spec, bucket=args.bucket or "user/bucket", dry_run=True)
-                if args.provider == "hf_jobs"
-                else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
-            )
-            emit_final_json({"tool": "launch_gpu", "ok": True, "exit_code": 0, "job_id": args.job_id, "provider": args.provider, "kind": "probe", "dry_run": True, "command": cmd, "wall_sec": round(time.monotonic() - t0, 4)})
-            return 0
-        sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
-        return 3
+        return _execute_cloud_launch(
+            spec,
+            t0=t0,
+            volume=args.volume,
+            bucket=args.bucket,
+            modal_secrets=args.modal_secret,
+            scheduling_timeout=args.scheduling_timeout,
+            detach=not args.no_detach,
+            dry_run=args.dry_run,
+        )
 
-    if args.gpu == "rtx-pro-6000" and not args.probe_json:
+    if norm_gpu and norm_gpu.lower().startswith("rtx-pro-6000") and not args.probe_json:
         sys.stderr.write("--probe-json is required before training on rtx-pro-6000\n")
         return 2
 
@@ -1548,7 +1823,7 @@ def _main(argv: Sequence[str]) -> int:
         overrides = build_overrides(
             args.override,
             output_job_id=out_jid,
-            gpu=args.gpu,
+            gpu=norm_gpu,
             save_every_min=args.save_every_min,
             probe_json_path=args.probe_json,
         )
@@ -1566,7 +1841,7 @@ def _main(argv: Sequence[str]) -> int:
         child_argv=(),
         heartbeat_mode="supervisor",
         output_job_id=out_jid,
-        gpu=args.gpu,
+        gpu=norm_gpu,
         timeout_min=args.timeout_min,
         usd_per_hour=args.usd_per_hour,
         max_spend_usd=args.max_spend_usd,
@@ -1574,49 +1849,18 @@ def _main(argv: Sequence[str]) -> int:
         probe_steps=10,
         env={},
         git_sha="HEAD",
-        image_tag=resolve_image_tag(args.gpu),
+        image_tag=resolve_image_tag(norm_gpu),
     )
-    if args.dry_run:
-        cmd = (
-            build_hf_jobs_command(spec, bucket=args.bucket, dry_run=True)
-            if args.provider == "hf_jobs"
-            else ["modal", "run", "--detach", "exp_align/infra/launch_gpu.py::modal_entry", "--job-spec-b64", encode_job_spec(spec)]
-        )
-        w_cmd, hbs_cmd = format_watch_commands(
-            provider=args.provider,
-            job_id=args.job_id,
-            provider_job_id="DRY_RUN",
-            watchdog_dir=_REPO_ROOT.parent / "watchdog",
-            local_state_dir=_REPO_ROOT.parent / "data_artifacts" / "launches",
-            volume=args.volume,
-            bucket=args.bucket or "user/bucket",
-            max_spend_usd=args.max_spend_usd,
-        )
-        emit_final_json(
-            {
-                "tool": "launch_gpu",
-                "ok": True,
-                "exit_code": 0,
-                "job_id": args.job_id,
-                "provider": args.provider,
-                "provider_job_id": "DRY_RUN",
-                "run_dir": f"/outputs/runs/{args.job_id}",
-                "heartbeat_volume_path" if args.provider == "modal" else "heartbeat_bucket_path": f"/runs/{args.job_id}/heartbeat.json",
-                "watch_cmd": w_cmd,
-                "hb_sync_cmd": hbs_cmd,
-                "dry_run": True,
-                "command": cmd,
-                "wall_sec": round(time.monotonic() - t0, 4),
-            }
-        )
-        return 0
-
-    cli_bin = "hf" if args.provider == "hf_jobs" else "modal"
-    if not shutil.which(cli_bin):
-        sys.stderr.write(f"Missing required CLI '{cli_bin}' on PATH.\n")
-        return 2
-    sys.stderr.write("Live cloud execution should be invoked with explicit provider credentials.\n")
-    return 3
+    return _execute_cloud_launch(
+        spec,
+        t0=t0,
+        volume=args.volume,
+        bucket=args.bucket,
+        modal_secrets=args.modal_secret,
+        scheduling_timeout=args.scheduling_timeout,
+        detach=not args.no_detach,
+        dry_run=args.dry_run,
+    )
 
 
 if __name__ == "__main__":
