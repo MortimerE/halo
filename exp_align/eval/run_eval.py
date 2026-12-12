@@ -681,10 +681,26 @@ def _main(argv: Sequence[str]) -> int:
             )
             _write_shard_atomic(paths, shard, its, completions, item_scores, tok_counts)
             if args.dump_samples and its:
-                stride = max(1, len(its) // 24)
-                for idx in range(0, len(its), stride):
-                    if idx // stride >= 24:
+                by_key_idx: dict[str, list[int]] = {}
+                for idx, it_s in enumerate(its):
+                    by_key_idx.setdefault(it_s.key, []).append(idx)
+                ordered_keys = sorted(by_key_idx)
+                picked: list[int] = []
+                cap = min(24, len(its))
+                round_idx = 0
+                while len(picked) < cap:
+                    added_any = False
+                    for k_key in ordered_keys:
+                        bucket = by_key_idx[k_key]
+                        if round_idx < len(bucket):
+                            picked.append(bucket[round_idx])
+                            added_any = True
+                            if len(picked) >= cap:
+                                break
+                    if not added_any:
                         break
+                    round_idx += 1
+                for idx in picked:
                     it_s = its[idx]
                     sc_s = item_scores[idx]
                     sample_rows.append(

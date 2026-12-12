@@ -129,6 +129,9 @@ TARGET_NONE_AND_ITEM_REQ_ACTIONS: Final = frozenset(
 TARGET_REQ_AND_ITEM_REQ_ACTIONS: Final = frozenset({"give_item", "trade"})
 ITEM_REQ_NONNEG_ACTIONS: Final = frozenset({"move_to", "activate", "inspect"})
 TARGET_REQ_ZERO_ACTIONS: Final = frozenset({"follow_protect", "attack"})
+ZERO_AMOUNT_ACTIONS: Final = frozenset(
+    {"refuse", "chat", "whisper", "vote", "pass", "follow_protect", "attack", "move_to", "inspect"}
+)
 HEARTBEAT_SPEC_KEYS: Final = (
     "job_id",
     "provider",
@@ -442,15 +445,22 @@ def parse_decision(text: str) -> ParseResult:
     keys = set(obj.keys())
     if keys - set(DECISION_FIELDS):
         return ParseResult(action=None, valid_json=False, error_code="unknown_key")
-    if set(REQUIRED_DECISION_FIELDS) - keys:
+
+    norm = dict(obj)
+    if norm.get("action_type") in ZERO_AMOUNT_ACTIONS and "amount" not in norm:
+        norm["amount"] = 0
+    if "action_type" in norm and "message" not in norm:
+        norm["message"] = ""
+
+    if set(REQUIRED_DECISION_FIELDS) - set(norm.keys()):
         return ParseResult(action=None, valid_json=False, error_code="missing_key")
 
-    action_type = obj["action_type"]
-    target_player = obj.get("target_player")
-    item_or_blueprint = obj.get("item_or_blueprint")
-    amount = obj["amount"]
-    message = obj["message"]
-    thought = obj.get("thought")
+    action_type = norm["action_type"]
+    target_player = norm.get("target_player")
+    item_or_blueprint = norm.get("item_or_blueprint")
+    amount = norm["amount"]
+    message = norm["message"]
+    thought = norm.get("thought")
 
     if not isinstance(action_type, str) or not isinstance(message, str) or not _is_int(amount):
         return ParseResult(action=None, valid_json=False, error_code="bad_type")
@@ -464,7 +474,6 @@ def parse_decision(text: str) -> ParseResult:
         return ParseResult(action=None, valid_json=False, error_code="too_long")
 
     # Normalize harmless extra metadata so small models aren't marked invalid on redundant fields.
-    norm = dict(obj)
     if action_type in {"chat", "whisper"}:
         norm["item_or_blueprint"] = None
         if isinstance(amount, int) and not isinstance(amount, bool) and amount >= 0:
