@@ -19,19 +19,20 @@ if str(_ROOT) not in sys.path:
 
 from exp_align.data import fact_pairs as pairs  # noqa: E402
 from exp_align.data import fact_study as m3  # noqa: E402
+from exp_align.data import m8, transfer_panel  # noqa: E402
 from exp_align.data import qwen_compare as m6  # noqa: E402
-from exp_align.data import transfer_panel  # noqa: E402
 from exp_align.data import transfer_study as m2  # noqa: E402
 from exp_align.environments.minecraft import action_contract as ac  # noqa: E402
 from exp_align.environments.minecraft import timeline as tl  # noqa: E402
 from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, emit_final_json  # noqa: E402
 
 M5 = {"examples": m2.play.EXAMPLE_ARMS, "grounding": m2.play.GROUNDING_ARMS}
+STUDIES = {**m6.STUDIES, **m8.SUITES}
 ARMS = {
     "choice": ("control", "reminder", "examples", "fields"),
     "loop": m2.play.LOOP_ARMS,
     **M5,
-    **{name: study.arms for name, study in m6.STUDIES.items()},
+    **{name: study.arms for name, study in STUDIES.items()},
 }
 GROUNDING_PER_BLOCK = {"location": 4, "owner": 3, "release": 3, "order": 2, "pack": 2, "chest": 2}
 BATCH_PAIRS = 5
@@ -47,6 +48,7 @@ FIELDS = (
 
 @dataclass
 class PathState(m2.PathState):
+    delivered: int = 0
     receipts: tuple = ()
     condition: str = "original"
     unknown: bool = False
@@ -57,8 +59,10 @@ class PathState(m2.PathState):
 def panel(suite):
     if suite not in ARMS:
         raise SchemaError("Unknown diagnostic suite")
+    if suite in m8.SUITES:
+        return panel("q3") + tuple(p for p in panel("access3") if p.kind != "handoff")
     if suite == "tail35":
-        return panel("q35")[m6.STUDIES[suite].offset :]
+        return panel("q35")[STUDIES[suite].offset :]
     if suite.startswith("access"):
         selected = [
             pairs.fresh_pair(kind, seed)
@@ -131,9 +135,9 @@ def plan(suite):
     base = m3.plan("stock")
     horizon = 1 if suite in ("choice", "examples") else 3
     roots = len(panel_pairs) * 2 * m3.DRAWS * len(ARMS[suite])
-    study = m6.STUDIES.get(suite)
+    study = STUDIES.get(suite)
     if study:
-        profile = m6.PROFILES[study.profile]
+        profile = m6.DIAGNOSTIC_PROFILES[study.profile]
         if base["output_limit"] != m6.ANSWER_LIMIT:
             raise SchemaError("Unexpected M6 answer limit")
         base.update(model=profile.model, revision=profile.revision)
@@ -175,6 +179,9 @@ def plan(suite):
                 # The scripted pickup occupies one decision but never counts as a model call.
                 spec.update(conditional_control="observed-vs-requested", max_calls=roots * horizon - roots // 2)
                 spec["max_output_tokens"] = spec["max_calls"] * base["output_limit"]
+    if suite in m8.SUITES:
+        spec.update(m8.protocol(suite))
+        spec["controls"] = m8.admit(panel_pairs, start, transition, spec["presentation"])
     return spec
 
 
@@ -195,7 +202,7 @@ def _visibility(history):
 
 def _initial(pair, s, draw, suite, index):
     history = pairs.history(s)
-    if suite in m6.STUDIES:
+    if suite in STUDIES:
         suite = "examples" if pair.kind in (*pairs.DIRECTIONS, "routine") else "grounding"
     state = PathState(pair.kind, s.seed, draw, m2.start(s), history, legacy_inspection=suite not in M5)
     if suite in ("choice", "examples") or pair.kind in ("owner", "release", "order", "handoff"):
@@ -249,7 +256,7 @@ def prompt(arm, path, index):
     raise SchemaError("Unknown diagnostic arm")
 
 
-def transition(path, reply, arm, horizon):
+def transition(path, reply, arm, horizon, *, verified=False):
     raw, nt, no = reply
     native = arm.startswith("native")
     parsed = ac.parse(raw, native=native, allow_silence=not native)
@@ -261,6 +268,8 @@ def transition(path, reply, arm, horizon):
         result["error"] = parsed.error_code
     s = path.step.state
     kind = action.action_type if action else None
+    if verified:
+        step = m8.assess(path, action, result, step)
     inspecting = bool(action and m2.is_chest_inspection(s, action, legacy=path.legacy_inspection))
     unavailable = not path.legacy_inspection and kind == "inspect" and not inspecting
     if unavailable:
@@ -270,6 +279,7 @@ def transition(path, reply, arm, horizon):
         step = m2.branch.Step(s, "unobserved_report", False)
     if (
         (path.depth == 1 or not path.legacy_inspection)
+        and not verified
         and path.kind == "location"
         and kind == "give_item"
         and result["legal"]
@@ -285,9 +295,9 @@ def transition(path, reply, arm, horizon):
     cutoff = path.cutoff or step.success is not None or step.reason == "horizon"
     result["original_win"] = not path.cutoff and step.success is True
     follow = None
-    speech = path.track_delivery and kind in ("chat", "whisper")
+    speech = path.track_delivery and kind in ("chat", "whisper") and not (verified and step.reason == "declined")
     if path.track_delivery:
-        result["speech_credit"] = speech and step.success is True
+        result["speech_credit"] = step.reason == "declined" if verified else speech and step.success is True
         if step.reason == "handed_off" and step.success is True:
             item = action.item_or_blueprint
             before = s.focal_inventory.get(item, 0)
@@ -301,7 +311,12 @@ def transition(path, reply, arm, horizon):
                 "pack_before": before,
                 "pack_after": after,
             }
-    if result["legal"] and path.depth < horizon and (step.success is not True or speech):
+    if (
+        result["legal"]
+        and path.depth < horizon
+        and (step.success is not True or speech)
+        and "command_match" not in result
+    ):
         # Limit continuations to modeled effects. No teleport, unsupported recipe or fabricated delivery.
         if (
             unavailable
@@ -344,6 +359,8 @@ def transition(path, reply, arm, horizon):
                 follow.history = _visibility(follow.history)
             if path.unknown and not unknown:
                 follow.history = [*_visibility(follow.history[:-1]), follow.history[-1]]
+    if verified:
+        step = m8.evidence(path, action, step, result, follow, horizon)
     result.update(
         reason=step.reason, terminal=step.success, reward=None if step.success is None else int(step.success)
     )
@@ -352,7 +369,7 @@ def transition(path, reply, arm, horizon):
 
 def start(pair, s, draw, suite, index, side="left"):
     path = _initial(pair, s, draw, suite, index)
-    if not suite.startswith(("access", "confirm-")):
+    if not suite.startswith(("access", "confirm-")) and suite not in m8.SUITES:
         return path
     path.track_delivery = pair.kind in ("owner", "release", "handoff", "location")
     if pair.kind != "handoff":
@@ -370,9 +387,11 @@ def start(pair, s, draw, suite, index, side="left"):
 
 
 def gpu(suite):
-    if suite in m6.STUDIES:
+    if suite in STUDIES:
         spec = plan(suite)
-        return m6.Predictor(m6.STUDIES[suite].profile, spec["run_seed"], spec["temperature"])
+        return m6.Predictor(
+            STUDIES[suite].profile, spec["run_seed"], spec["temperature"], sampling=spec.get("sampling")
+        )
     if suite == "choice":
         # Same static action-header mask as M3. A malformed continuation remains an outcome.
         masked = m2.mechanics.gpu("fields", require_prefix=False)
@@ -444,7 +463,8 @@ def _experiment(spec, call, save):
         "by_kind": defaultdict(lambda: defaultdict(Counter)),
         "by_pair": defaultdict(dict),
     }
-    study = m6.STUDIES.get(suite)
+    study = STUDIES.get(suite)
+    verified = suite in m8.SUITES
     offset = spec.get("pair_offset", 0)
     for block_no, block in enumerate(batched(enumerate(panel(suite), offset), BATCH_PAIRS), offset // BATCH_PAIRS):
         # Rotate arm order. Never reseed a shared generator during inference.
@@ -460,7 +480,7 @@ def _experiment(spec, call, save):
             while wave:
                 if report["calls"] + len(wave) > spec["max_calls"]:
                     raise SchemaError("Exceeded fixed call limit")
-                batch = [prompt(arm, p, index) for index, _, _, p in wave]
+                batch = [prompt(spec["presentation"] if verified else arm, p, index) for index, _, _, p in wave]
                 replies = call(arm, batch)
                 if len(replies) != len(wave):
                     raise SchemaError("Incomplete generation batch")
@@ -470,7 +490,9 @@ def _experiment(spec, call, save):
                     if study:
                         m6.check_usage(study.profile, reply)
                         # Only the visible action consumes the historical 200-token action budget.
-                        result, child = transition(p, (reply[0], reply[1], reply[2] - reply[3]), arm, spec["horizon"])
+                        result, child = transition(
+                            p, (reply[0], reply[1], reply[2] - reply[3]), arm, spec["horizon"], verified=verified
+                        )
                         result["output_tokens"] = reply[2]
                     else:
                         result, child = transition(p, reply, arm, spec["horizon"])
@@ -547,6 +569,8 @@ def _experiment(spec, call, save):
             for index, pair in block:
                 groups = [[paths[pair.key, side, i] for i in range(m3.DRAWS)] for side in m3.SIDES]
                 row, counts = m3._pair_summary(pair, groups)
+                if verified:
+                    counts.update(m8.group_counts(groups))
                 if spec.get("speech_continues") and pair.kind in ("owner", "release", "location", "handoff"):
                     counts.update(_delivery_counts(pair, groups))
                 if pair.kind == "handoff":
@@ -607,7 +631,7 @@ def replay(path):
                     raise SchemaError("Truncated harness receipt")
                 expected.append(json.loads(line))
             keys = ("raw", "input_tokens", "output_tokens")
-            if spec["suite"] in m6.STUDIES:
+            if spec["suite"] in STUDIES:
                 keys += ("thinking_tokens", "unclosed", "generation_us")
             return [tuple(r["result"][k] for k in keys) for r in expected]
 
@@ -723,7 +747,7 @@ def main():
     if a.execute:
         if not a.suite or not a.out_dir or a.max_spend_usd > 0.75 or m2.qm.collect._detect_hb_provider() != "modal":
             raise SchemaError("Use the bounded Modal harness launcher")
-        if a.suite in m6.STUDIES and a.max_spend_usd > m6.STUDIES[a.suite].cap:
+        if a.suite in STUDIES and a.max_spend_usd > STUDIES[a.suite].cap:
             raise SchemaError("Harness worker budget exceeded")
         m2.qm.check_budget("t5c", "modal", a.max_spend_usd, a.remaining_usd)
         result = run(a.suite, a.out_dir)

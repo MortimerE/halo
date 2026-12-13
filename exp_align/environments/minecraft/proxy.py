@@ -388,6 +388,19 @@ class ProxyRuntimeState:
                 fwd_body["tools"] = action_contract.tools()
             elif play_arm:
                 fwd_body["messages"] = prompt_msgs
+                if play_arm == play_prompt.FACTS:
+                    settings = play_prompt.LIVE_SAMPLING
+                    if (
+                        any(k in body and body[k] != value for k, value in settings.items())
+                        or body.get("chat_template_kwargs", {}) not in ({}, {"enable_thinking": False})
+                        or body.get("max_tokens", 256) not in (200, 256)
+                    ):
+                        return 400, {"error": "Conflicting facts_result inference settings"}
+                    fwd_body.update(
+                        settings,
+                        max_tokens=play_prompt.LIVE_ANSWER_LIMIT,
+                        chat_template_kwargs={"enable_thinking": False},
+                    )
             req_payload = json.dumps(fwd_body).encode("utf-8")
             headers = {"Content-Type": "application/json"}
             if self.api_key:

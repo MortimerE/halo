@@ -26,10 +26,14 @@ class Profile:
 
     @property
     def model(self):
+        if self.preset == "qwen35-9b":
+            return "Qwen/Qwen3.5-9B"
         return MODEL_PRESETS[self.preset].hub_id
 
     @property
     def revision(self):
+        if self.preset == "qwen35-9b":
+            return "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
         return MODEL_PRESETS[self.preset].revision or qm.REVISION
 
     @property
@@ -37,9 +41,11 @@ class Profile:
         return self.minutes / 10
 
     def render(self, tokenizer, messages):
-        kwargs = {"enable_thinking": self.thinking} if self.preset == "qwen35-4b" else {}
+        # Same text template on the two pinned dense 3.5 models. Verify it after rendering.
+        template = "qwen35-4b" if self.preset == "qwen35-9b" else self.preset
+        kwargs = {"enable_thinking": self.thinking} if template == "qwen35-4b" else {}
         text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kwargs)
-        qm.check_template(messages, text, preset=self.preset, thinking=self.thinking)
+        qm.check_template(messages, text, preset=template, thinking=self.thinking)
         return text
 
 
@@ -48,6 +54,7 @@ PROFILES = {
     "q35": Profile("qwen35-4b", False, 4),
     "q35think": Profile("qwen35-4b", True, 7),
 }
+DIAGNOSTIC_PROFILES = {**PROFILES, "q9": Profile("qwen35-9b", False, 7)}
 
 
 @dataclass(frozen=True)
@@ -114,7 +121,7 @@ def check_usage(suite, reply):
     if len(reply) != 6:
         raise SchemaError("Missing M6 usage receipt")
     raw, nin, nout, reasoning, unclosed, elapsed = reply
-    thinking = PROFILES[suite].thinking
+    thinking = DIAGNOSTIC_PROFILES[suite].thinking
     if (
         not isinstance(raw, str)
         or type(unclosed) is not bool
@@ -132,8 +139,9 @@ def check_usage(suite, reply):
 class Predictor:
     """One checkpoint per process, one generator seed per job, no scenario-aware masks."""
 
-    def __init__(self, suite, seed, temperature):
-        self.profile = profile = PROFILES[suite]
+    def __init__(self, suite, seed, temperature, *, sampling=None):
+        self.profile = profile = DIAGNOSTIC_PROFILES[suite]
+        self.sampling = dict(sampling or {})
         if run_eval.AutoTokenizer is None:
             raise SchemaError("M6 requires the Halo GPU image")
         run_eval.torch.manual_seed(seed)
@@ -167,6 +175,7 @@ class Predictor:
         if (
             request.get("temperature", self.temperature) != self.temperature
             or request.get("max_tokens", ANSWER_LIMIT) < ANSWER_LIMIT
+            or any(request.get(k, v) != v for k, v in getattr(self, "sampling", {}).items())
         ):
             raise SchemaError("Incompatible live generation options")
         raw, nin, nout, reasoning, unclosed, _ = self(arm, [request["messages"]])[0]
@@ -198,6 +207,8 @@ class Predictor:
         sizes = enc["attention_mask"].sum(-1).tolist()
         width = enc["input_ids"].shape[1]
         think = THINK_LIMIT if self.profile.thinking else 0
+        if width + ANSWER_LIMIT + think > qm.TOKEN_LIMIT:
+            raise SchemaError("Diagnostic exceeds model input budget")
         processor = ActionProcessor(
             self.grammar if arm == "typed" else None,
             width,
@@ -214,6 +225,7 @@ class Predictor:
             temperature=self.temperature,
             pad_token_id=tok.pad_token_id,
             eos_token_id=self.eos,
+            **self.sampling,
         )
         with run_eval.torch.inference_mode():
             output = self.model.generate(

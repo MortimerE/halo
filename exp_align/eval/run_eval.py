@@ -356,7 +356,11 @@ def _load_model_for_eval(
     assert AutoModelForCausalLM is not None
     cls = AutoModelForCausalLM
     # Match Halo text_only_model and its model.layers LoRA paths on the M6 candidate.
-    if base_model != QWEN35.hub_id and AutoConfig is not None and AutoModelForImageTextToText is not None:
+    if (
+        base_model not in (QWEN35.hub_id, "Qwen/Qwen3.5-9B")
+        and AutoConfig is not None
+        and AutoModelForImageTextToText is not None
+    ):
         cfg = AutoConfig.from_pretrained(base_model, **tok_kwargs)
         archs = getattr(cfg, "architectures", None) or []
         if getattr(cfg, "vision_config", None) is not None or any(

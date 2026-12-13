@@ -119,6 +119,11 @@ def run(container, arm):
                     assert "tools" not in payload
                     if arm == "inventory_result":
                         assert "Carried stock" in msg[0]["content"]
+                    if arm == proxy.play_prompt.FACTS:
+                        assert "Carried stock" in msg[0]["content"] and "actor=P0\n" in msg[-1]["content"]
+                        assert payload["max_tokens"] == proxy.play_prompt.LIVE_ANSWER_LIMIT
+                        assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+                        assert all(payload[k] == v for k, v in proxy.play_prompt.LIVE_SAMPLING.items())
                     if arm == "deposit_first_result":
                         assert "Move 2 kelp from pack to shared chest." in msg[0]["content"]
                     if 0 < len(received) <= 6:
@@ -234,7 +239,7 @@ if __name__ == "__main__":
     parser.add_argument("--disposable-container", required=True)
     parser.add_argument(
         "--arm",
-        choices=("json_result", "native_result", "inventory_result", "deposit_first_result"),
+        choices=("json_result", "native_result", "inventory_result", "deposit_first_result", proxy.play_prompt.FACTS),
         default="json_result",
     )
     args = parser.parse_args()

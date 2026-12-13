@@ -14,8 +14,8 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from exp_align.data.fact_pairs import SUITES as FACT_SUITES  # noqa: E402
+from exp_align.data.harness_study import STUDIES  # noqa: E402
 from exp_align.data.mechanics_arms import SUITES  # noqa: E402
-from exp_align.data.qwen_compare import STUDIES  # noqa: E402
 from exp_align.data.qwen_mining import (  # noqa: E402
     PILOT,
     REVISION,

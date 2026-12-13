@@ -75,9 +75,9 @@ class TestHarnessStudy(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d:
                 path = Path(d) / suite
                 reply = ("oops", 100, 2)
-                if suite in study.m6.STUDIES:
-                    model = study.m6.STUDIES[suite].profile
-                    reply += (int(study.m6.PROFILES[model].thinking), False, 1)
+                if suite in study.STUDIES:
+                    model = study.STUDIES[suite].profile
+                    reply += (int(study.m6.DIAGNOSTIC_PROFILES[model].thinking), False, 1)
                 result = study.run(suite, path, lambda arm, msgs, row=reply: [row] * len(msgs))
                 self.assertEqual(result["calls"], study.plan(suite)["root_calls"])
                 self.assertTrue(result["complete"])
@@ -102,8 +102,8 @@ class TestHarnessStudy(unittest.TestCase):
                 "--remaining-usd",
                 "0.75",
             ]
-            if suite in study.m6.STUDIES:
-                profile = study.m6.STUDIES[suite]
+            if suite in study.STUDIES:
+                profile = study.STUDIES[suite]
                 args[args.index("--max-spend-usd") + 1] = str(profile.cap)
                 args[args.index("--timeout-min") + 1] = str(profile.minutes)
             plan = command(args)
