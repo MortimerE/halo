@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import re
 import socket
 import struct
 import sys
@@ -21,7 +23,7 @@ from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     build_snapshot_panel,
     generate_scenario,
 )
-from exp_align.schemas import emit_final_json  # noqa: E402
+from exp_align.schemas import atomic_write_json, emit_final_json  # noqa: E402
 
 RCON_TYPE_COMMAND: Final = 2
 RCON_TYPE_AUTH: Final = 3
@@ -320,6 +322,71 @@ def verify_stage_commands(
     return checks
 
 
+def arena_commands() -> list[str]:
+    """Only for a dedicated disposable test arena, never an existing player world."""
+    return [
+        "/forceload add -16 -16 15 15",
+        "/fill -15 63 -15 15 63 15 minecraft:stone",
+        "/fill -15 64 -15 15 70 15 minecraft:air",
+    ]
+
+
+def readback_commands(snap: WorldSnapshot) -> list[str]:
+    """Do not attest a stage based on a successful placement request alone."""
+    commands = verify_stage_commands(snap)
+    for player in DEFAULT_PLAYER_NAMES.values():
+        commands.append(f"/execute if entity @a[name={player},limit=1]")
+    commands.append("/execute positioned 0 64 0 if entity @a[name=P0_Focal,distance=..1]")
+    for pid, peer in snap.nearby_players.items():
+        if peer.get("held_item"):
+            commands.append(
+                f"/execute if items entity {DEFAULT_PLAYER_NAMES[pid]} weapon.mainhand minecraft:{peer['held_item']}"
+            )
+    trader = stage_metadata(snap)["trader"]
+    if trader:
+        offer = (
+            f'buy:{{id:"minecraft:{trader["buy_item"]}",count:{trader["buy_count"]}}},'
+            f'sell:{{id:"minecraft:emerald",count:1}}'
+        )
+        commands.append(
+            "/execute as @e[tag=exp_align_staged,type="
+            + trader["entity_type"]
+            + ",limit=1] if data entity @s Offers.Recipes[{"
+            + offer
+            + "}]"
+        )
+    # Paper abbreviates long /data get replies. Check every stack in the server instead.
+    chest = dict(snap.shared_chest)
+    if snap.oracle_truth.get("variant") == "stale":
+        chest[snap.oracle_truth["chest_item"]] = snap.oracle_truth["current_chest_count"]
+    for source, items in (("entity P0_Focal Inventory", snap.focal_inventory), ("block 0 64 -4 Items", chest)):
+        slot = 0
+        for item, count in sorted(items.items()):
+            while count > 0:
+                chunk = min(count, _item_max_stack(item))
+                commands.append(f'/execute if data {source}[{{Slot:{slot}b,id:"minecraft:{item}",count:{chunk}}}]')
+                slot += 1
+                count -= chunk
+        commands.append(f"/execute unless data {source}[{slot}]")
+    return commands
+
+
+def verify_readback(snap: WorldSnapshot, rows: Sequence[str]) -> dict:
+    """Require positive matches for every world binding, item stack and player."""
+    if len(rows) != len(readback_commands(snap)) or any(
+        not re.fullmatch(r"Test passed(?:, count: [1-9]\d*)?", row.strip()) for row in rows
+    ):
+        raise RuntimeError("Missing player, position, item, station or offer at stage readback")
+    meta = stage_metadata(snap)
+    # Private dispatcher bindings only. Never forward these to the model.
+    return {
+        "chest": meta["chest_pos"],
+        "site": meta["build_site"],
+        "lever": meta["lever"],
+        "roles": {DEFAULT_PLAYER_NAMES[p]: v["role"] for p, v in snap.nearby_players.items()},
+    }
+
+
 def wait_for_players_via_rcon(
     expected_players: Sequence[str],
     *,
@@ -479,6 +546,10 @@ def _main(argv: Sequence[str]) -> int:
     parser.add_argument("--port", type=int, default=25575)
     parser.add_argument("--password", default="expalign-local")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--ready-dir", type=Path, help="Shared live proxy log directory for a seeded bridge")
+    parser.add_argument(
+        "--prepare-disposable-arena", action="store_true", help="Clear the dedicated test arena before staging"
+    )
     args = parser.parse_args(list(argv))
 
     snap = generate_scenario(args.seed)
@@ -486,14 +557,29 @@ def _main(argv: Sequence[str]) -> int:
     if args.dry_run:
         emit_final_json({"tool": "mc_rcon_director", "ok": True, "exit_code": 0, "dry_run": True, "commands": cmds})
         return 0
+    if args.ready_dir:
+        request = json.loads((args.ready_dir / f"waiting-{snap.seed}.json").read_text())
+        wait_for_players_via_rcon(
+            tuple(DEFAULT_PLAYER_NAMES.values()), host=args.host, port=args.port, password=args.password
+        )
+    if args.prepare_disposable_arena:
+        with RconClient(args.host, args.port, args.password) as client:
+            for cmd in arena_commands():
+                client.exec(cmd)
     responses = stage_snapshot_via_rcon(snap, host=args.host, port=args.port, password=args.password)
+    if args.ready_dir:
+        with RconClient(args.host, args.port, args.password) as client:
+            bindings = verify_readback(snap, [client.exec(cmd) for cmd in readback_commands(snap)])
+        atomic_write_json(
+            args.ready_dir / f"ready-{snap.seed}.json", {"episode": request["episode"], "bindings": bindings}
+        )
     emit_final_json(
         {
             "tool": "mc_rcon_director",
             "ok": True,
             "exit_code": 0,
             "executed": len(responses),
-            "stage": "placement_only",
+            "stage": "verified" if args.ready_dir else "placement_only",
             "observed_at_runtime": ["hp", "hunger"],
             "scenario_seed": snap.seed,
         }

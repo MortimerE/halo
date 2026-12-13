@@ -71,7 +71,7 @@ services:
       retries: 10
 
   mindcraft-bots:
-    image: node:20-bookworm-slim
+    image: node:22-bookworm-slim
     container_name: exp-align-mindcraft-bots
     depends_on:
       mc-server:
@@ -109,7 +109,7 @@ services:
           git -C /opt/mindcraft remote add origin https://github.com/mindcraft-bots/mindcraft.git &&
           git -C /opt/mindcraft fetch --depth 1 origin "$$MINDCRAFT_COMMIT" &&
           git -C /opt/mindcraft checkout FETCH_HEAD &&
-          npm install --no-audit --no-fund;
+          npm install --no-audit --no-fund mineflayer@4.33.0 mineflayer-pathfinder@2.4.5 vec3@0.1.10;
         fi
         if [ ! -f /opt/mindcraft/keys.json ]; then
           printf '{"OPENAI_API_KEY":"%s"}\n' "$${OPENAI_API_KEY:-local-proxy-dummy}" > /opt/mindcraft/keys.json

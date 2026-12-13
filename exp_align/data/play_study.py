@@ -116,10 +116,12 @@ def complete(child, raw):
     }
 
 
-def generate(worker, batch):
+def generate(worker, batch, *, native=False):
     items, rendered, lengths = [], [], []
     for name, messages in batch:
-        text = previous.render(worker.tokenizer, messages, False)
+        text = previous.render(worker.tokenizer, messages, native)
+        if native and text.count("<tool_response>") != sum(m["role"] == "tool" for m in messages):
+            raise SchemaError("Missing native action result")
         length = len(worker.tokenizer(text, add_special_tokens=False)["input_ids"])
         if not 0 < length <= qm.TOKEN_LIMIT - previous.OUTPUT:
             raise SchemaError("Play prompt exceeds the generation limit")

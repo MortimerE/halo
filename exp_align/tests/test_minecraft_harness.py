@@ -383,7 +383,8 @@ class TestMinecraftHarness(unittest.TestCase):
         self.assertIn('VERSION: "1.21.6"', compose_txt)
         self.assertIn('VIEW_DISTANCE: "4"', compose_txt)
         self.assertIn("e1c1fc3ffa481506c2445fc639e16dba504b5920", compose_txt)
-        self.assertIn("node:20", compose_txt)
+        self.assertIn("node:22", compose_txt)
+        self.assertIn("mineflayer@4.33.0", compose_txt)
         self.assertIn("mindcraft-bots/mindcraft", compose_txt)
 
         profiles_dir = mc_dir / "mindcraft_profiles"

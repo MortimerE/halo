@@ -23,6 +23,7 @@ from exp_align.data.qwen_mining import (  # noqa: E402
     check_budget,
     checked_temperature,
     train_seeds,
+    train_shard,
 )
 from exp_align.data.transfer_panel import ARMS as TRANSFER_ARMS  # noqa: E402
 from exp_align.infra import launch_gpu  # noqa: E402
@@ -30,6 +31,7 @@ from exp_align.schemas import JOB_ID_PATTERN, SchemaError  # noqa: E402
 
 TRANSFER = {f"transfer-{arm}": arm for arm in TRANSFER_ARMS}
 FACTS = {f"facts-{suite}": suite for suite in FACT_SUITES}
+HARNESS = {"harness-choice": "choice", "harness-loop": "loop"}
 ARMS = {
     "sft": ("sft", "sft-lora", "qwen/sft", None),
     "reverse": ("self-distill", "self-distill", "qwen/self_distill", "reverse_kl"),
@@ -38,11 +40,24 @@ ARMS = {
 }
 
 
-def command(argv: list[str]) -> list[str]:
+def command(argv: list[str], *, shard: dict | None = None) -> list[str]:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "stage",
-        choices=("pilot", "study", "actions", "play", "play-core", *SUITES, *TRANSFER, *FACTS, "t5c", "train", *ARMS),
+        choices=(
+            "pilot",
+            "study",
+            "actions",
+            "play",
+            "play-core",
+            *SUITES,
+            *TRANSFER,
+            *FACTS,
+            *HARNESS,
+            "t5c",
+            "train",
+            *ARMS,
+        ),
         help="play runs the original five-arm comparison. play-core runs four arms without the alternate guide order",
     )
     p.add_argument("--control-id", help="Completed six-sibling development pilot for the separate four-plus-two study")
@@ -87,7 +102,7 @@ def command(argv: list[str]) -> list[str]:
     ]
     if not a.execute:
         common.append("--dry-run")
-    if a.stage in ("actions", "play", "play-core", *SUITES, *TRANSFER, *FACTS):
+    if a.stage in ("actions", "play", "play-core", *SUITES, *TRANSFER, *FACTS, *HARNESS):
         if (
             a.control_id
             or a.cohort_id
@@ -111,7 +126,12 @@ def command(argv: list[str]) -> list[str]:
         if a.stage == "play-core":
             child.append("--core")
         script = "action_study" if a.stage == "actions" else "play_study"
-        if a.stage in SUITES or a.stage in TRANSFER or a.stage in FACTS:
+        if a.stage in HARNESS:
+            if a.max_spend_usd > 0.75 or a.timeout_min > 7 or a.usd_per_hour < 6:
+                raise SchemaError("Each harness diagnostic allows seven minutes and $0.75 at $6/hour or above")
+            child.extend(["--suite", HARNESS[a.stage]])
+            script = "harness_study"
+        elif a.stage in SUITES or a.stage in TRANSFER or a.stage in FACTS:
             if a.max_spend_usd > 0.5 or a.timeout_min > 5 or a.usd_per_hour < 6:
                 raise SchemaError("Mechanics studies allow at most five minutes and $0.50 each at $6/hour or above")
             if a.stage in FACTS:
@@ -185,7 +205,8 @@ def command(argv: list[str]) -> list[str]:
         if not a.review:
             raise SchemaError("Provide the graded pilot or previous tranche review")
         record = json.loads(a.review.read_text())
-        count = len(train_seeds(record, a.reviewed_pilot, a.seed_start, a.episodes))
+        seeds = train_seeds(record, a.reviewed_pilot, a.seed_start, a.episodes)
+        count = len(seeds)
         public_fields = (
             "stage",
             "prompt_version",
@@ -214,6 +235,12 @@ def command(argv: list[str]) -> list[str]:
                 str(a.seed_start),
             ]
         )
+        if shard is not None:
+            subset, expected = train_shard(seeds, record["temperature"], shard["index"], shard["count"])
+            if expected != shard:
+                raise SchemaError("Review changed after partitioning")
+            child.extend(["--shard", json.dumps(shard, separators=(",", ":"))])
+            count = len(subset)
     elif a.episodes or a.seed_start != 100000 or a.stage == "t5c" and (a.review or a.reviewed_pilot):
         raise SchemaError("Pilot and T5c use fixed cohorts, without a review override")
     elif a.temperature is not None:

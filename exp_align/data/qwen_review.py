@@ -237,6 +237,8 @@ def replay(run: Path, *, diagnostic: bool = False) -> dict[str, Any]:
 def _checked_run(run: Path, *, diagnostic: bool = False) -> dict:
     """Gate downstream use on a full replay without admitting any child as a sibling."""
     result = replay(run, diagnostic=diagnostic)
+    if "shard" in result:
+        raise SchemaError("Merge all T6 shards before grading or review")
     if result["stage"] == "t5c":
         from exp_align.data import branch_study  # noqa: PLC0415 - study uses the base replay above
 

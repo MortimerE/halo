@@ -439,13 +439,17 @@ class VisuospatialSampler {
           count: 8,
         });
         const nextDiscovered = {};
+        const containers = (positions || []).filter(p => {
+          const name = this.bot.blockAt?.(p)?.name || p.name;
+          return ['chest', 'barrel', 'trapped_chest'].includes(name);
+        });
         let idx = 0;
         for (const pos of positions || []) {
           if (!pos || !Number.isFinite(pos.x)) continue;
           const blk = typeof this.bot.blockAt === 'function' ? this.bot.blockAt(pos) : null;
           const bName = String(blk?.name || pos.name || 'interactable').replace(/^minecraft:/, '');
           let label = bName;
-          if ((bName === 'chest' || bName === 'trapped_chest' || bName === 'barrel') && !this.landmarks.shared_chest && !nextDiscovered.shared_chest) {
+          if (containers.length === 1 && containers[0] === pos && !this.landmarks.shared_chest) {
             label = 'shared_chest';
           } else if (this.landmarks[label] || nextDiscovered[label]) {
             idx += 1;
@@ -607,7 +611,7 @@ class VisuospatialSampler {
         hurtNames.has(name) ||
         swingNames.has(name);
 
-      if (changed || this.frames.length === 0) {
+      if (changed || this.frames.length === 0 || category === 'villager' || category === 'hostile') {
         motion.push(tags.join(', '));
       }
       this.prevEntities.set(key, {
@@ -693,7 +697,7 @@ class VisuospatialSampler {
         (m) => Math.hypot(m.pos.x - pl.position.x, m.pos.z - pl.position.z) <= 5.0
       );
       if (nearMob) {
-        parts.push(`attacked_by=${nearMob.name}`);
+        parts.push(`nearby_hostile=${nearMob.name}`);
       }
       entries.push(`${name}(${parts.join(', ')})`);
     }
@@ -794,7 +798,7 @@ function runSelfTest() {
   if (obsUnverified.includes('experience_orb') || obsUnverified.includes('arrow')) {
     throw new Error(`Noise entity leaked into observation:\n${obsUnverified}`);
   }
-  if (!obsUnverified.includes('cave_spider [hostile]') || !obsUnverified.includes('attacked_by=cave_spider')) {
+  if (!obsUnverified.includes('cave_spider [hostile]') || !obsUnverified.includes('nearby_hostile=cave_spider')) {
     throw new Error(`Expected cave_spider hostile detection in:\n${obsUnverified}`);
   }
   if (!obsUnverified.includes('furnace(') || !obsUnverified.includes('shared_chest(')) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import random
@@ -99,7 +100,7 @@ def _hosted(args: argparse.Namespace) -> collect.ProviderSpec:
 class QwenTransport:
     """Check the pinned tokenizer and batch local GPU requests."""
 
-    def __init__(self):
+    def __init__(self, *, seed: int = 42):
         if run_eval.AutoTokenizer is None:
             raise SchemaError("Use the Halo image or a compatible Transformers, PyTorch and PEFT environment")
         self.tokenizer = run_eval.AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
@@ -107,7 +108,7 @@ class QwenTransport:
         self.queue: list[tuple[dict, Future]] = []
         self.lock = threading.Lock()
         self.generation = threading.Lock()
-        run_eval.torch.manual_seed(42)
+        run_eval.torch.manual_seed(seed)
         self.model = run_eval._load_model_for_eval(
             MODEL,
             dtype_val=run_eval.torch.bfloat16,
@@ -324,11 +325,21 @@ def _sampling_plan(args: argparse.Namespace) -> tuple[list[int], float]:
     return seeds, DEFAULT_TEMPERATURE
 
 
+def train_shard(seeds: list[int], temperature: float, index: int, count: int) -> tuple[list[int], dict]:
+    """Bind each contiguous partition to the same ordered training selection."""
+    if not 0 <= index < count or not 2 <= count <= len(seeds):
+        raise SchemaError("Require at least two nonempty shards and a valid index")
+    digest = hashlib.sha256(json.dumps([seeds, temperature, count]).encode()).hexdigest()
+    shard = {"index": index, "count": count, "selection": digest, "rng_seed": int(digest[:12], 16) + index}
+    return seeds[len(seeds) * index // count : len(seeds) * (index + 1) // count], shard
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("stage", choices=STAGES)
     p.add_argument("--provider", required=True, choices=("modal", "mistral"))
     p.add_argument("--provider-file", type=Path)
+    p.add_argument("--shard", type=json.loads, help=argparse.SUPPRESS)
     p.add_argument("--pilot-json", help=argparse.SUPPRESS)
     p.add_argument("--review", type=Path)
     p.add_argument("--reviewed-pilot", action="store_true")
@@ -345,6 +356,14 @@ def main() -> int:
     args = p.parse_args()
     check_budget(args.stage, args.provider, args.max_spend_usd, args.remaining_usd)
     seeds, temperature = _sampling_plan(args)
+    if args.shard is not None:
+        if args.stage != "train" or not isinstance(args.shard, dict):
+            raise SchemaError("Only train cohorts support sharding")
+        seeds, shard = train_shard(seeds, temperature, args.shard["index"], args.shard["count"])
+        if shard != args.shard or args.max_tokens != len(seeds) * 6 * TOKEN_LIMIT:
+            raise SchemaError("Worker selection or token allowance differs from the frozen partition")
+        if args.execute and args.out_dir and args.out_dir.exists():
+            raise SchemaError("Shards require fresh output directories")
     if args.max_tokens <= 0 or not args.job_id or not args.out_dir:
         raise SchemaError("Require positive --max-tokens, --job-id and --out-dir")
     qwen = args.provider != "mistral"
@@ -360,6 +379,8 @@ def main() -> int:
         "max_spend_usd": args.max_spend_usd,
         "max_tokens": args.max_tokens,
     }
+    if args.shard is not None:
+        plan["shard"] = args.shard
     paired = args.stage == "t5c"
     if paired:
         plan.update(study=T5C_STUDY, max_child_requests=len(seeds) * MAX_CHILDREN)
@@ -379,7 +400,8 @@ def main() -> int:
     if paired and result_path.exists() and json.loads(result_path.read_text()).get("ok"):
         # Preserve the original job ID and controls when only child receipts need completing.
         return _finish_t5c(args.out_dir, None)
-    worker = QwenTransport() if qwen else None
+    seed = args.shard["rng_seed"] if args.shard else 42
+    worker = QwenTransport(seed=seed) if qwen else None
     result = asyncio.run(
         collect.run_mine_async(
             job_id=args.job_id,

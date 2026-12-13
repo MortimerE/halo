@@ -13,6 +13,9 @@ ARMS = ("v10", "guide", "stock", "history", "alternate")
 LIVE_ARMS = (*ARMS, "transfer")
 HISTORY = ("history", "alternate")
 MAX_PRIOR = 2
+LOOP_ARMS = ("json", "json_result", "native", "native_result")
+OBSERVED = "Earlier actions were requests. Use observed results to tell what changed."
+JSON_END = "Respond with your next action as a single JSON object."
 TRANSFER = (
     "One action per turn. The pack is what you hold. The shared chest is separate. "
     "N is the amount moved, not a destination total. Transfers require stock at the source and permission.\n"
@@ -36,6 +39,84 @@ MECHANICS = (
     "inspect reads the shared chest (I=shared_chest). It does not report counts. "
     "move_to requests a destination. follow_protect requests an escort of a player."
 )
+
+
+def loop_messages(history, arm, receipts=()):
+    """The same observations for direct tokenizer use and the live proxy. Receipts follow their calls."""
+    if arm not in LOOP_ARMS:
+        raise SchemaError("Unknown feedback protocol")
+    messages = render(history, "transfer")
+    n = (len(messages) - 2) // 2
+    if len(receipts) > n:
+        raise SchemaError("Receipt without a request")
+    native = arm.startswith("native")
+    system = messages[0]["content"]
+    if native:
+        guide = ac.instructions(native=True).replace("Earlier assistant actions already happened.", OBSERVED)
+        system = system.replace(ac.instructions(), guide)
+        system = system.replace(TRANSFER.splitlines()[-1], "For speech use the message argument. Omit unused fields.")
+    else:
+        system += "\n" + OBSERVED
+    out = [{"role": "system", "content": system}]
+    for index in range(n + 1):
+        obs = messages[1 + 2 * index]["content"]
+        if native:
+            obs = obs.replace(JSON_END, "Call one function for your next action.")
+        if index:
+            msg = messages[2 * index]
+            action = ac.parse(msg["content"], allow_silence=True).action
+            if not action:
+                raise SchemaError("Invalid prior request")
+            if native:
+                out.append(
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{"type": "function", "function": ac.call(action)}],
+                    }
+                )
+            else:
+                out.append(msg)
+            if arm.endswith("result"):
+                receipt = (
+                    receipts[index - n - 1]
+                    if index > n - len(receipts)
+                    else {"skill": action.action_type, "status": "requested"}
+                )
+                if (
+                    not isinstance(receipt, dict)
+                    or receipt.get("skill") != action.action_type
+                    or receipt.get("status")
+                    not in ("requested", "unavailable", "observed", "pending", "partial", "failed")
+                    or set(receipt)
+                    - {
+                        "skill",
+                        "status",
+                        "container",
+                        "item",
+                        "pack_before",
+                        "pack_after",
+                        "storage_before",
+                        "storage_after",
+                        "recipient",
+                        "collector",
+                        "powered",
+                        "obtained",
+                        "output_item",
+                        "emerald_delta",
+                        "silent",
+                        "reached",
+                    }
+                    or any(type(v) not in (int, bool, str, type(None)) for v in receipt.values())
+                ):
+                    raise SchemaError("Invalid or mismatched physical receipt")
+                text = json.dumps(receipt, separators=(",", ":"))
+                if native:
+                    out.append({"role": "tool", "content": text})
+                else:
+                    obs += "\nPrevious result: " + text
+        out.append({"role": "user", "content": obs})
+    return out
 
 
 def _guide(system: str, arm: str) -> str:

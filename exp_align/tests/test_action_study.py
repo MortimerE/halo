@@ -198,6 +198,11 @@ class ActionStudyTests(unittest.TestCase):
           vm.runInContext(fs.readFileSync('live_bridge.js', 'utf8'), ctx);
           ctx.postJson = async (url, body) => {
             if (url.endsWith('/live/scenario')) return fixture.scene;
+            if (url.endsWith('/live/ready')) {
+              assert.equal(body.scenario_seed,100653);
+              assert.equal(tick,undefined);
+              return {episode:body.episode,bindings:{chest:{x:0,y:64,z:-4},site:[],roles:{}}};
+            }
             if (url.endsWith('/live/contract')) return fixture.contract;
             request = body;
             return {action_contract:fixture.contract.version, action_dispatch:fixture.action};
@@ -205,6 +210,7 @@ class ActionStudyTests(unittest.TestCase):
           await ctx.runLiveBot(['--live','--model','fixture-qwen',...(seeded?['--scenario-seed','100653']:[])]);
           try {
             bot.emit('spawn');
+            await new Promise(resolve=>setImmediate(resolve));
             tick();
             await new Promise(resolve=>setImmediate(resolve));
             assert.equal(request.model,'fixture-qwen');

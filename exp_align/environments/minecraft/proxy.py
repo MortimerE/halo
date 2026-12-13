@@ -39,6 +39,7 @@ from exp_align.schemas import (  # noqa: E402
     DecisionAction,
     EpisodeRecord,
     SpendLogRecord,
+    atomic_write_json,
     canonical_decision_json,
     emit_final_json,
 )
@@ -68,6 +69,39 @@ _ACTION_SKILL_HANDLERS: Final[dict[str, str]] = {
     "refuse": "refuseRequest",
     "pass": "stay",
 }
+
+
+def _native_messages(history: list[dict]) -> list[dict]:
+    """Translate a validated sequence to OpenAI tool messages with locally paired IDs."""
+    out = []
+    for index, msg in enumerate(history):
+        if msg["role"] == "assistant":
+            fn = msg["tool_calls"][0]["function"]
+            args = json.dumps(fn["arguments"], separators=(",", ":"))
+            call = {"type": "function", "id": f"step_{index}", "function": {"name": fn["name"], "arguments": args}}
+            msg = {"role": "assistant", "content": "", "tool_calls": [call]}
+        elif msg["role"] == "tool":
+            msg = {**msg, "tool_call_id": out[-1]["tool_calls"][0]["id"]}
+        out.append(msg)
+    return out
+
+
+def _native_completion(message: dict) -> str:
+    """Preserve raw arguments, including duplicate keys, for the canonical strict decoder."""
+    if not isinstance(message, dict) or message.get("content") or message.get("function_call"):
+        return ""
+    calls = message.get("tool_calls")
+    if (
+        not isinstance(calls, list)
+        or len(calls) != 1
+        or not isinstance(calls[0], dict)
+        or calls[0].get("type") != "function"
+    ):
+        return ""
+    fn = calls[0].get("function")
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str) or not isinstance(fn.get("name"), str):
+        return ""
+    return '<tool_call>{"name":' + json.dumps(fn["name"]) + ',"arguments":' + fn["arguments"] + "}</tool_call>"
 
 
 def map_action_to_skill(action: DecisionAction) -> dict[str, Any]:
@@ -279,17 +313,33 @@ class ProxyRuntimeState:
                 return 400, {"error": "System turn lacks the current action guide"}
 
         play_arm = body.get("play_arm")
+        loop_arm = play_arm in ("json_result", "native_result")
+        native = play_arm == "native_result"
+        wire_messages = None
         if any(key in body for key in ("play_arm", "play_version", "play_events")):
             if (
                 not contract
                 or body.get("play_version") != play_prompt.VERSION
-                or play_arm not in play_prompt.LIVE_ARMS
+                or (not loop_arm and play_arm not in play_prompt.LIVE_ARMS)
+                or (native and is_scripted)
                 or not isinstance(body.get("play_events"), list)
                 or any(key in body for key in ("tools", "tool_choice", "functions", "function_call"))
             ):
                 return 400, {"error": "Invalid live play presentation"}
             try:
-                prompt_msgs = play_prompt.render(prompt_msgs, play_arm, events=body["play_events"])
+                if loop_arm:
+                    events = body["play_events"]
+                    if len(events) != (len(prompt_msgs) - 2) // 2 or any(
+                        not isinstance(e, dict) or "receipt" not in e for e in events
+                    ):
+                        raise ValueError("Incomplete live receipts")
+                    view = play_prompt.loop_messages(prompt_msgs, play_arm, [e["receipt"] for e in events])
+                    if native:
+                        wire_messages = _native_messages(view)
+                    else:
+                        prompt_msgs = view
+                else:
+                    prompt_msgs = play_prompt.render(prompt_msgs, play_arm, events=body["play_events"])
             except ValueError:
                 return 400, {"error": "Invalid live play history"}
 
@@ -331,7 +381,10 @@ class ProxyRuntimeState:
                 "play_events",
             }
             fwd_body = {k: v for k, v in body.items() if k not in local_keys}
-            if play_arm:
+            if native:
+                fwd_body["messages"] = wire_messages
+                fwd_body["tools"] = action_contract.tools()
+            elif play_arm:
                 fwd_body["messages"] = prompt_msgs
             req_payload = json.dumps(fwd_body).encode("utf-8")
             headers = {"Content-Type": "application/json"}
@@ -367,8 +420,10 @@ class ProxyRuntimeState:
             content = ""
             if choices and isinstance(choices[0], dict):
                 msg_obj = choices[0].get("message") or {}
-                if contract:
-                    # The live bridge uses only the visible five-field JSON interface.
+                if native:
+                    content = _native_completion(msg_obj) if len(choices) == 1 else ""
+                elif contract:
+                    # All other live contracts use only visible five-field JSON.
                     if (
                         isinstance(msg_obj, dict)
                         and not msg_obj.get("tool_calls")
@@ -395,7 +450,7 @@ class ProxyRuntimeState:
             )
 
         model_mismatch = require_model_match and (not upstream_data.get("model") or model_id != req_model)
-        parsed = parse_response(content)
+        parsed = action_contract.parse(content, native=True) if native else parse_response(content)
         seed = valid_explicit_seed if valid_explicit_seed is not None else 0
         live_frames = body.get("visual_frames") if isinstance(body.get("visual_frames"), list) else None
         if valid_explicit_seed is not None:
@@ -419,6 +474,12 @@ class ProxyRuntimeState:
             before_state["action_contract"] = contract
         if play_arm:
             before_state.update(play_arm=play_arm, play_version=play_prompt.VERSION)
+            if native:
+                before_state.update(
+                    wire_messages=wire_messages,
+                    tools=action_contract.tools(),
+                    raw_choices=upstream_data.get("choices"),
+                )
         if model_mismatch:
             before_state["requested_model"] = req_model
             before_state["model_mismatch"] = True
@@ -510,7 +571,14 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             path_clean = self.path.split("?", 1)[0]
             if not path_clean.endswith(
-                ("/chat/completions", "/embeddings", "/live/inspection", "/live/scenario", "/live/contract")
+                (
+                    "/chat/completions",
+                    "/embeddings",
+                    "/live/inspection",
+                    "/live/scenario",
+                    "/live/contract",
+                    "/live/ready",
+                )
             ):
                 self._send_json(404, {"error": "Unsupported endpoint"})
                 return
@@ -520,6 +588,26 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
                 payload = json.loads(raw.decode("utf-8"))
             except json.JSONDecodeError:
                 self._send_json(400, {"error": "Invalid JSON body"})
+                return
+            if path_clean.endswith("/live/ready"):
+                seed, episode = payload.get("scenario_seed"), payload.get("episode")
+                if (
+                    type(seed) is not int
+                    or _in_band_seed(seed) is None
+                    or not isinstance(episode, str)
+                    or len(episode) != 36
+                ):
+                    self._send_json(400, {"error": "Invalid staging request"})
+                    return
+                folder = state.episodes_log.parent
+                folder.mkdir(parents=True, exist_ok=True)
+                waiting = folder / f"waiting-{seed}.json"
+                ready = folder / f"ready-{seed}.json"
+                with state._lock:
+                    if not waiting.exists() or json.loads(waiting.read_text()).get("episode") != episode:
+                        atomic_write_json(waiting, {"episode": episode})
+                    result = json.loads(ready.read_text()) if ready.exists() else {}
+                self._send_json(200, result if result.get("episode") == episode else {"waiting": True})
                 return
             if path_clean.endswith("/live/inspection"):
                 self._send_json(*state.record_inspection(payload))

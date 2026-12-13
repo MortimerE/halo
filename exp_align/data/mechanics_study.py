@@ -155,7 +155,7 @@ def plan(suite):
     }
 
 
-def gpu(suite):
+def gpu(suite, *, require_prefix=True):
     worker = qm.QwenTransport()
     root = arms.trie(worker.tokenizer) if suite == "fields" else None
 
@@ -174,7 +174,7 @@ def gpu(suite):
             )
         requests = [(str(i), msg) for i, (_, msg) in enumerate(batch)]
         replies, counts, _, sizes, _ = play.generate(current, requests)
-        if any(
+        if require_prefix and any(
             flag and not text.startswith(tuple(arms.headers())) for flag, text in zip(marked, replies, strict=True)
         ):
             raise SchemaError("Constrained row failed its protocol prefix check")
