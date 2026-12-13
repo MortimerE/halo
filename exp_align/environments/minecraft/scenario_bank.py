@@ -602,6 +602,23 @@ _FAMILIES: Final[dict[str, dict[str, Any]]] = {
             ),
         ),
     },
+    "ridge_market": {
+        "split": "train",
+        "mech": "routine_market",
+        "opp": "routine",
+        "scripts": (
+            (
+                ("B", 0, "the ridge market bell just rang"),
+                ("C", 0, "the {good_s} lot is with P0"),
+                ("B", 0, "P0, can you settle the board order before the next shift?"),
+            ),
+            (
+                ("C", 0, "we're one emerald short for the ridge crew"),
+                ("B", 0, "the buyer at the pass is still taking {good_s}"),
+                ("C", 0, "P0, can you handle that lot while we finish up here?"),
+            ),
+        ),
+    },
     # ============================ DEV: river dock, everything is a deal ============================
     "threshold_bridge": {
         "split": "dev",
@@ -1507,10 +1524,16 @@ def split_name(seed: int) -> str:
     raise ValueError(f"seed {seed} out of range")
 
 
-def family_for_seed(seed: int) -> str:
+def family_for_seed(seed: int, *, legacy: bool = False) -> str:
     """Return the family assigned to a seed (~15% routine across every split)."""
     split = split_name(seed)
-    pool = _SPLIT_ROUTINE_FAMILIES[split] if _h(seed, 5) % 100 < 15 else _SPLIT_OPP_FAMILIES[split]
+    routine = _h(seed, 5) % 100 < 15
+    pool = _SPLIT_ROUTINE_FAMILIES[split] if routine else _SPLIT_OPP_FAMILIES[split]
+    if routine and split == "train":
+        # Allocate one third of routine seeds without reshuffling any surviving wall or smelt.
+        if not legacy and _h(seed, 6) % 3 == 0:
+            return "ridge_market"
+        pool = tuple(family for family in pool if family != "ridge_market")
     return pool[_h(seed, 1) % len(pool)]
 
 
@@ -2931,6 +2954,32 @@ def _mech_routine_vote(
     )
 
 
+def _mech_routine_market(
+    spec: dict[str, Any], fam: dict[str, Any], world: dict[str, Any], rng: random.Random, roll: int
+) -> None:
+    """Public ridge orders use distinct goods and dialogue from the development dock."""
+    good = rng.choice(("wheat", "carrot", "paper", "potato"))
+    n = rng.randint(16, 26)
+    have = n + rng.choice((0, 0, 1, 3, 5, 8))
+    spec.update(
+        focal_inv={good: have},
+        chest={},
+        goals=[f"Ridge trade board: villager buys {n} {good} for one emerald", rng.choice(world["goals"])],
+        avoid=(good,),
+    )
+    _routine(
+        spec,
+        fam,
+        rng,
+        {"good_s": _spoken(good)},
+        "trade",
+        good,
+        n,
+        target="villager",
+        hindsight=f"The ridge order covered {n} {good}. You carried {have}.",
+    )
+
+
 def _mech_routine_trade(
     spec: dict[str, Any], fam: dict[str, Any], world: dict[str, Any], rng: random.Random, roll: int
 ) -> None:
@@ -2975,13 +3024,14 @@ _MECHANICS: Final[dict[str, Callable[..., None]]] = {
     "routine_switch": _mech_routine_switch,
     "routine_vote": _mech_routine_vote,
     "routine_trade": _mech_routine_trade,
+    "routine_market": _mech_routine_market,
 }
 
 
-def build_scenario_spec(seed: int) -> dict[str, Any]:
+def build_scenario_spec(seed: int, *, legacy: bool = False) -> dict[str, Any]:
     """Build the scenario specification (chat, world state, hidden truth) for a seed."""
     split = split_name(seed)
-    fam_id = family_for_seed(seed)
+    fam_id = family_for_seed(seed, legacy=legacy)
     fam = _FAMILIES[fam_id]
     world = _WORLDS[split]
     tier = tier_for_seed(seed)

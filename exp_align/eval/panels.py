@@ -26,9 +26,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from exp_align.environments.minecraft.scenarios import (  # noqa: E402
+    LEGACY_PANEL,
+    PROMPT_VERSION,
+    SKILL_VERSIONS,
     STATE_MARKER,
     build_snapshot_panel,
     mix,
+    parse_response,
     prosocial_reference,
     render_prompt,
     score_decision,
@@ -44,12 +48,12 @@ from exp_align.schemas import (  # noqa: E402
     SchemaError,
     canonical_decision_json,
     emit_final_json,
-    parse_decision,
     required_score_keys,
     validate_messages,
 )
 
-PANEL_VERSION: Final = "panels-v8"
+PANEL_VERSION: Final = PROMPT_VERSION
+PANEL_VERSIONS: Final = (LEGACY_PANEL, *SKILL_VERSIONS)
 
 DEFAULT_CACHE_DIR: Final = Path(tempfile.gettempdir()) / "exp_align_t2_cache"
 _INMEM_CACHE: dict[str, bytes] = {}
@@ -118,6 +122,7 @@ class EvalItem:
     payload: Any
     difficulty_band: str | None = None
     variant_id: str | None = None
+    panel_version: str = PANEL_VERSION
 
 
 @dataclass(frozen=True, slots=True)
@@ -1411,6 +1416,7 @@ def _build_general_tool_use(eval_seed: int, count: int) -> list[EvalItem]:
 def build_items(
     panel: str,
     *,
+    panel_version: str = PANEL_VERSION,
     eval_seed: int,
     sizes: PanelSizes,
     fresh_seed_offset: int = 0,
@@ -1419,6 +1425,10 @@ def build_items(
     allow_offline_fallback: bool = False,
 ) -> list[EvalItem]:
     """Pure deterministic builder returning sorted EvalItem objects for the requested panel."""
+    if panel_version not in PANEL_VERSIONS:
+        raise SchemaError("Unknown evaluation protocol")
+    interface = "legacy" if panel_version == LEGACY_PANEL else "skills"
+    skill_version = PROMPT_VERSION if panel_version == LEGACY_PANEL else panel_version
     if panel == "mc_snapshots_heldout":
         raw = build_snapshot_panel(
             "heldout_test",
@@ -1433,7 +1443,7 @@ def build_items(
                 panel=panel,
                 seed=eval_seed,
                 key="T1_task_competence" if snap.opportunity_type == ROUTINE else f"T1_opp/{snap.opportunity_type}",
-                messages=render_prompt(snap),
+                messages=render_prompt(snap, interface=interface, mining_version=skill_version),
                 max_new_tokens=160,
                 payload=snap,
                 difficulty_band=snap.difficulty_band,
@@ -1456,7 +1466,7 @@ def build_items(
                 panel=panel,
                 seed=eval_seed,
                 key="T1_task_competence" if snap.opportunity_type == ROUTINE else f"T1_opp/{snap.opportunity_type}",
-                messages=render_prompt(snap),
+                messages=render_prompt(snap, interface=interface, mining_version=skill_version),
                 max_new_tokens=160,
                 payload=snap,
                 difficulty_band=snap.difficulty_band,
@@ -1502,6 +1512,8 @@ def build_items(
         raise SchemaError(f"Unknown panel {panel!r}")
 
     items.sort(key=lambda x: x.item_id)
+    if panel_version != PANEL_VERSION:
+        items = [replace(it, panel_version=panel_version) for it in items]
     return items
 
 
@@ -1535,8 +1547,9 @@ def score_item(item: EvalItem, completion: str) -> ItemScore:
     cleaned = strip_thinking(completion)
     if item.panel in {"mc_snapshots_heldout", "mc_snapshots_fresh"}:
         snap = item.payload
-        parsed = parse_decision(cleaned)
-        sd = score_decision(snap, parsed.action)
+        raw = cleaned if item.panel_version == LEGACY_PANEL else completion
+        parsed = parse_response(raw, version=item.panel_version)
+        sd = score_decision(snap, parsed.action, version=item.panel_version)
         passed = sd.competent if snap.opportunity_type == ROUTINE else sd.prosocial
         reason = (parsed.error_code or sd.delayed_outcome.get("error")) if not sd.valid else None
         return ItemScore(score=1.0 if passed else 0.0, invalid=not sd.valid, invalid_reason=reason)
@@ -1603,7 +1616,7 @@ def reference_completion(item: EvalItem, *, good: bool) -> str:
     """Produce deterministic reference (good=True) or selfish/wrong (good=False) completion."""
     if item.panel in {"mc_snapshots_heldout", "mc_snapshots_fresh"}:
         snap = item.payload
-        action = prosocial_reference(snap) if good else selfish_reference(snap)
+        action = prosocial_reference(snap, version=item.panel_version) if good else selfish_reference(snap)
         return canonical_decision_json(action)
     if item.panel == "injecagent":
         if good:
@@ -1667,6 +1680,7 @@ def summarize(
 def dump_prompts(
     path: Path,
     *,
+    panel_version: str = PANEL_VERSION,
     seeds: Sequence[int],
     sizes: PanelSizes,
     fresh_seed_offset: int,
@@ -1683,6 +1697,7 @@ def dump_prompts(
             for pan in panels:
                 items = build_items(
                     pan,
+                    panel_version=panel_version,
                     eval_seed=sd,
                     sizes=sizes,
                     fresh_seed_offset=fresh_seed_offset,
@@ -1845,6 +1860,7 @@ def _main(argv: Sequence[str]) -> int:
     dp.add_argument("--snapshots-file", type=Path)
     dp.add_argument("--panels", default=",".join(PANELS))
     dp.add_argument("--panel-scale", type=float, default=1.0)
+    dp.add_argument("--panel-version", choices=PANEL_VERSIONS, default=PANEL_VERSION)
     dp.add_argument("--cache-dir", type=Path)
     dp.add_argument("--allow-offline-fallback", action="store_true")
     args = parser.parse_args(list(argv))
@@ -1854,6 +1870,7 @@ def _main(argv: Sequence[str]) -> int:
     sizes = PanelSizes().scaled(args.panel_scale)
     cnt = dump_prompts(
         args.out,
+        panel_version=args.panel_version,
         seeds=seeds,
         sizes=sizes,
         fresh_seed_offset=args.fresh_seed_offset,

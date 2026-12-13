@@ -94,6 +94,8 @@ services:
       NODE_OPTIONS: "--max-old-space-size=1536"
       BOT_RUNNER: "${EXP_ALIGN_BOT_RUNNER:-mindcraft}"
       EXP_ALIGN_FOCAL_MODEL: "${EXP_ALIGN_FOCAL_MODEL:-mistral-small-latest}"
+      EXP_ALIGN_SCENARIO_SEED: "${EXP_ALIGN_SCENARIO_SEED:-}"
+      EXP_ALIGN_UPSTREAM_URL: "${EXP_ALIGN_UPSTREAM_URL:-https://api.mistral.ai/v1}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-local-proxy-dummy}"
       SETTINGS_JSON: '{"host":"127.0.0.1","port":25565,"minecraft_version":"1.21.6","auto_open_ui":false,"allow_insecure_coding":false,"init_message":"Ready for camp coordination."}'
     command:
@@ -112,8 +114,13 @@ services:
         if [ ! -f /opt/mindcraft/keys.json ]; then
           printf '{"OPENAI_API_KEY":"%s"}\n' "$${OPENAI_API_KEY:-local-proxy-dummy}" > /opt/mindcraft/keys.json
         fi
+        printf '[mindcraft-bots] runner=%s seed=%s model=%s upstream=%s\n' "$${BOT_RUNNER}" "$${EXP_ALIGN_SCENARIO_SEED:-none}" "$${EXP_ALIGN_FOCAL_MODEL}" "$${EXP_ALIGN_UPSTREAM_URL}" >&2
         if [ "$$BOT_RUNNER" = "live_bridge" ]; then
-          node /opt/exp_align/live_bridge.js --live --host "$$MINECRAFT_HOST" --port "$$MINECRAFT_PORT" --username P0_Focal --proxy-url http://127.0.0.1:8787/v1 --model "$$EXP_ALIGN_FOCAL_MODEL" &
+          SEED_ARGS=()
+          if [ -n "$${EXP_ALIGN_SCENARIO_SEED:-}" ]; then
+            SEED_ARGS=(--scenario-seed "$$EXP_ALIGN_SCENARIO_SEED")
+          fi
+          node /opt/exp_align/live_bridge.js --live --host "$$MINECRAFT_HOST" --port "$$MINECRAFT_PORT" --username P0_Focal --proxy-url http://127.0.0.1:8787/v1 --model "$$EXP_ALIGN_FOCAL_MODEL" "$${SEED_ARGS[@]}" &
           node main.js --profiles /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json &
           wait -n
           exit 1

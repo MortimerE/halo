@@ -20,6 +20,7 @@ def graded(seeds, stage="pilot", preferred="routine"):
         "model": mining.MODEL,
         "revision": mining.REVISION,
         "prompt_version": mining.collect.MINING_PROMPT_VERSION,
+        "temperature": 1.15,
         "verified": True,
         "seeds": seeds,
         "json_rate": 1.0,
@@ -33,18 +34,18 @@ def graded(seeds, stage="pilot", preferred="routine"):
 
 class ReturnSampling(unittest.TestCase):
     def test_old_prompt_review_cannot_select_a_new_cohort(self):
-        for old in (None, "mining-v2"):
+        for old in (None, "mining-v2", "mining-v3", "mining-v4", "mining-v5", "mining-v6", "mining-v7", "panels-v9"):
             with self.assertRaises(SchemaError):
                 mining.train_seeds(dict(graded(mining.PILOT), prompt_version=old), True, 100000, 100)
 
     def test_vote_contract_keeps_frozen_eval_and_strict_parser(self):
         snap = generate_scenario(200008)
-        original = render_prompt(snap)
+        original = render_prompt(snap, interface="legacy")
         self.assertEqual(
             hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest(),
             "975f2c7129c651582c093a4cdaf91a0dcbddb36f2517b66c1ba17c7370033103",
         )
-        prompt = render_prompt(snap, mining=True)
+        prompt = render_prompt(snap, mining=True, mining_version="mining-v7")
         self.assertEqual(original[1:], prompt[1:])
         self.assertIn("vote: amount 0", prompt[0]["content"])
         self.assertIn("pass: amount 0", prompt[0]["content"])
@@ -95,6 +96,9 @@ class ReturnSampling(unittest.TestCase):
         self.assertEqual(len(set(second)), 300)
 
     def test_bad_evidence(self):
+        for temperature in (None, 0, -1, True, float("nan"), float("inf")):
+            with self.assertRaises(SchemaError):
+                mining.train_seeds(dict(graded(mining.PILOT), temperature=temperature), True, 100000, 100)
         for counts in ({}, {"200000": 7}, {"300001": 2}, {"200000": True}):
             with self.assertRaises(SchemaError):
                 mining.train_seeds(dict(graded(mining.PILOT), verified_successes=counts), True, 100000, 100)

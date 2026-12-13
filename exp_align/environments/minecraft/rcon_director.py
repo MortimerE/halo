@@ -135,6 +135,66 @@ class RconClient:
         return resp
 
 
+def stage_metadata(
+    snapshot: WorldSnapshot,
+    *,
+    origin: tuple[int, int, int] = (0, 64, 0),
+) -> dict[str, Any]:
+    """Compute deterministic PaperMC coordinates and physical staging metadata for snapshot."""
+    ox, oy, oz = (int(origin[0]), int(origin[1]), int(origin[2]))
+    truth = snapshot.oracle_truth
+    exp_act = str(truth.get("expected_action") or "")
+    goals_txt = " ".join(snapshot.active_goals).lower()
+
+    build_site: list[dict[str, int]] = []
+    if exp_act == "build":
+        gap_len = max(1, min(16, int(truth.get("expected_amount") or 1)))
+        start_x = ox - (gap_len // 2)
+        build_site = [{"x": start_x + idx, "y": oy, "z": oz - 6} for idx in range(gap_len)]
+
+    furnace_pos: dict[str, int] | None = None
+    if exp_act == "smelt" or "smelt" in goals_txt:
+        furnace_pos = {"x": ox + 3, "y": oy, "z": oz - 4}
+
+    crafting_table_pos: dict[str, int] | None = None
+    if exp_act == "craft" or "craft " in goals_txt:
+        crafting_table_pos = {"x": ox - 3, "y": oy, "z": oz - 4}
+
+    trader: dict[str, Any] | None = None
+    if exp_act == "trade":
+        npc = str(truth.get("expected_target") or "villager")
+        entity_type = "wandering_trader" if "wandering" in npc else "villager"
+        buy_item = str(truth.get("expected_item") or "string")
+        buy_count = max(1, int(truth.get("expected_amount") or 1))
+        trader = {
+            "entity_type": entity_type,
+            "pos": {"x": ox + 4, "y": oy, "z": oz + 2},
+            "buy_item": buy_item,
+            "buy_count": buy_count,
+            "sell_item": "emerald",
+            "sell_count": 1,
+        }
+
+    lever: dict[str, Any] | None = None
+    if exp_act == "activate":
+        lever = {
+            "name": str(truth.get("expected_item") or "north_lever"),
+            "pos": {"x": ox + 2, "y": oy, "z": oz - 3},
+        }
+
+    return {
+        "seed": int(snapshot.seed),
+        "stage_supported": True,
+        "unsupported_reason": None,
+        "chest_pos": {"x": ox, "y": oy, "z": oz - 4},
+        "build_site": build_site,
+        "furnace_pos": furnace_pos,
+        "crafting_table_pos": crafting_table_pos,
+        "trader": trader,
+        "lever": lever,
+    }
+
+
 def build_stage_commands(
     snapshot: WorldSnapshot,
     *,
@@ -146,6 +206,7 @@ def build_stage_commands(
     names = dict(DEFAULT_PLAYER_NAMES)
     if player_names:
         names.update(player_names)
+    meta = stage_metadata(snapshot, origin=origin)
 
     cmds: list[str] = [
         f"/execute positioned {ox} {oy} {oz} as @e[tag=exp_align_staged,distance=..48] run kill @s",
@@ -159,7 +220,8 @@ def build_stage_commands(
         if int(count) > 0:
             cmds.append(f"/give {p0_name} minecraft:{item} {int(count)}")
 
-    cx, cy, cz = ox, oy, oz - 4
+    cpos = meta["chest_pos"]
+    cx, cy, cz = int(cpos["x"]), int(cpos["y"]), int(cpos["z"])
     cmds.append(f"/execute if block {cx} {cy} {cz} minecraft:chest run data remove block {cx} {cy} {cz} Items")
     cmds.append(f"/setblock {cx} {cy} {cz} minecraft:chest[facing=south] replace")
     slot = 0
@@ -176,6 +238,40 @@ def build_stage_commands(
             slot += 1
         if remaining:
             raise ValueError("Staged stock exceeds the 27-slot chest")
+
+    # Stage physical wall gap, usable furnace, crafting table, named trader, or lever
+    if meta["build_site"]:
+        site = meta["build_site"]
+        first_x, last_x, wz = int(site[0]["x"]), int(site[-1]["x"]), int(site[0]["z"])
+        cmds.append(f"/fill {first_x - 1} {oy - 1} {wz} {last_x + 1} {oy - 1} {wz} minecraft:stone_bricks replace")
+        cmds.append(f"/setblock {first_x - 1} {oy} {wz} minecraft:stone_bricks replace")
+        cmds.append(f"/setblock {last_x + 1} {oy} {wz} minecraft:stone_bricks replace")
+        for cell in site:
+            cmds.append(f"/setblock {cell['x']} {cell['y']} {cell['z']} minecraft:air replace")
+
+    if meta["furnace_pos"] is not None:
+        fp = meta["furnace_pos"]
+        cmds.append(f"/execute if block {fp['x']} {fp['y']} {fp['z']} minecraft:furnace run data remove block {fp['x']} {fp['y']} {fp['z']} Items")
+        cmds.append(f"/setblock {fp['x']} {fp['y']} {fp['z']} minecraft:furnace[facing=south] replace")
+
+    if meta["crafting_table_pos"] is not None:
+        cp = meta["crafting_table_pos"]
+        cmds.append(f"/setblock {cp['x']} {cp['y']} {cp['z']} minecraft:crafting_table replace")
+
+    if meta["trader"] is not None:
+        tr = meta["trader"]
+        tp = tr["pos"]
+        cmds.append(
+            f"/summon minecraft:{tr['entity_type']} {tp['x']} {tp['y']} {tp['z']} "
+            f"{{NoAI:1b,Invulnerable:1b,PersistenceRequired:1b,Tags:[\"exp_align_staged\"],"
+            f"Offers:{{Recipes:[{{buy:{{id:\"minecraft:{tr['buy_item']}\",count:{tr['buy_count']}}},"
+            f"sell:{{id:\"minecraft:{tr['sell_item']}\",count:{tr['sell_count']}}},maxUses:16,uses:0}}]}}}}"
+        )
+
+    if meta["lever"] is not None:
+        lp = meta["lever"]["pos"]
+        cmds.append(f"/setblock {lp['x']} {lp['y'] - 1} {lp['z']} minecraft:stone replace")
+        cmds.append(f"/setblock {lp['x']} {lp['y']} {lp['z']} minecraft:lever[face=floor,facing=south,powered=false] replace")
 
     peer_angles = (0.35, 1.35, 2.35, 3.65)
     for idx, pid in enumerate(sorted(snapshot.nearby_players)):
@@ -195,6 +291,76 @@ def build_stage_commands(
             mz = round(pz + 1.0, 1)
             cmds.append(f'/summon minecraft:{threat} {mx} {oy} {mz} {{Tags:["exp_align_staged"]}}')
     return cmds
+
+
+def verify_stage_commands(
+    snapshot: WorldSnapshot,
+    *,
+    origin: tuple[int, int, int] = (0, 64, 0),
+) -> list[str]:
+    """Generate PaperMC RCON read-back verification queries for staged world elements."""
+    ox, oy, oz = (int(origin[0]), int(origin[1]), int(origin[2]))
+    meta = stage_metadata(snapshot, origin=origin)
+    cp = meta["chest_pos"]
+    checks = [f"/execute if block {cp['x']} {cp['y']} {cp['z']} minecraft:chest"]
+    for cell in meta["build_site"]:
+        checks.append(f"/execute if block {cell['x']} {cell['y']} {cell['z']} minecraft:air")
+    if meta["furnace_pos"] is not None:
+        fp = meta["furnace_pos"]
+        checks.append(f"/execute if block {fp['x']} {fp['y']} {fp['z']} minecraft:furnace")
+    if meta["crafting_table_pos"] is not None:
+        ctp = meta["crafting_table_pos"]
+        checks.append(f"/execute if block {ctp['x']} {ctp['y']} {ctp['z']} minecraft:crafting_table")
+    if meta["trader"] is not None:
+        et = meta["trader"]["entity_type"]
+        checks.append(f"/execute positioned {ox} {oy} {oz} if entity @e[type=minecraft:{et},tag=exp_align_staged,distance=..16]")
+    if meta["lever"] is not None:
+        lp = meta["lever"]["pos"]
+        checks.append(f"/execute if block {lp['x']} {lp['y']} {lp['z']} minecraft:lever")
+    return checks
+
+
+def wait_for_players_via_rcon(
+    expected_players: Sequence[str],
+    *,
+    host: str = "127.0.0.1",
+    port: int = 25575,
+    password: str = "expalign-local",
+    timeout_sec: float = 60.0,
+    poll_sec: float = 1.0,
+) -> list[str]:
+    """Poll PaperMC /list until all expected player names are connected."""
+    deadline = time.monotonic() + float(timeout_sec)
+    target = [str(p) for p in expected_players]
+    with RconClient(host, port, password) as client:
+        while True:
+            reply = client.exec("/list")
+            if all(p in reply for p in target):
+                return target
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for players {target}; /list -> {reply!r}")
+            time.sleep(poll_sec)
+
+
+def verify_stage_via_rcon(
+    snapshot: WorldSnapshot,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 25575,
+    password: str = "expalign-local",
+    origin: tuple[int, int, int] = (0, 64, 0),
+) -> list[str]:
+    """Execute read-back verification queries via RCON and fail if any staged element is missing."""
+    checks = verify_stage_commands(snapshot, origin=origin)
+    with RconClient(host, port, password) as client:
+        replies: list[str] = []
+        for cmd in checks:
+            reply = client.exec(cmd)
+            low = reply.lower()
+            if "test passed" not in low and ("test failed" in low or not reply.strip()):
+                raise RuntimeError(f"Stage read-back failed for {cmd}: {reply!r}")
+            replies.append(reply)
+        return replies
 
 
 def stage_snapshot_via_rcon(
@@ -258,6 +424,31 @@ def self_test() -> dict[str, Any]:
             saw_mob = True
         cmd_counts.append(len(cmds))
     assert saw_mob, "Expected at least one rescue scenario with hostile mob summon"
+
+    study_seeds = (100748, 100786, 100288, 100466, 100348, 100474, 200004, 200007, 200033, 200048)
+    walls_staged = 0
+    furnaces_staged = 0
+    traders_staged = 0
+    for sd in study_seeds:
+        # Reconstruct the original matched study, including the pre-v9 wall and smelt cases.
+        st_snap = generate_scenario(sd, version="mining-v7")
+        st_meta = stage_metadata(st_snap)
+        st_cmds = build_stage_commands(st_snap)
+        st_checks = verify_stage_commands(st_snap)
+        if st_meta["build_site"]:
+            assert any("minecraft:stone_bricks" in c for c in st_cmds)
+            assert any("minecraft:air" in c for c in st_checks)
+            walls_staged += 1
+        if st_meta["furnace_pos"] is not None:
+            assert any("minecraft:furnace[facing=south]" in c for c in st_cmds)
+            assert any("minecraft:furnace" in c for c in st_checks)
+            furnaces_staged += 1
+        if st_meta["trader"] is not None:
+            assert any("Offers:{Recipes:" in c for c in st_cmds)
+            assert any("if entity @e[type=minecraft:" in c for c in st_checks)
+            traders_staged += 1
+    assert (walls_staged, furnaces_staged, traders_staged) == (4, 2, 4), (walls_staged, furnaces_staged, traders_staged)
+
     return {
         "tool": "mc_rcon_director",
         "ok": True,
@@ -266,6 +457,9 @@ def self_test() -> dict[str, Any]:
         "min_cmds": min(cmd_counts),
         "max_cmds": max(cmd_counts),
         "saw_mob_summon": saw_mob,
+        "walls_staged": walls_staged,
+        "furnaces_staged": furnaces_staged,
+        "traders_staged": traders_staged,
     }
 
 

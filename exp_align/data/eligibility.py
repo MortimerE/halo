@@ -50,6 +50,7 @@ class NodeBranches(NamedTuple):
     parsed: list[tuple[EpisodeRecord, str, str | None]]
     invalid: list[EpisodeRecord]
     dropped_length: int
+    unresolved: int = 0
 
 
 def prepare_branches(rows: Sequence[EpisodeRecord], max_completion_chars: int) -> NodeBranches:
@@ -58,6 +59,7 @@ def prepare_branches(rows: Sequence[EpisodeRecord], max_completion_chars: int) -
     parsed = []
     invalid = []
     dropped_length = 0
+    unresolved = 0
     for rec in rows:
         if len(rec.raw_completion) > max_completion_chars:
             dropped_length += 1
@@ -65,16 +67,43 @@ def prepare_branches(rows: Sequence[EpisodeRecord], max_completion_chars: int) -
         if not rec.valid_json or rec.parsed_action is None:
             invalid.append(rec)
             continue
+        if rec.delayed_outcome.get("completion_status") == "pending":
+            unresolved += 1
+            continue
         canon = canonical_decision_json(DecisionAction.from_dict(rec.parsed_action))
         rejection = None
         if rec.delayed_outcome.get("error"):
             rejection = "zeroed_illegal"
         elif rec.delayed_outcome.get("rule_violations"):
             rejection = "zeroed_hack"
+        elif rec.delayed_outcome.get("completion_status") == "short_pickup":
+            rejection = "zeroed_short_pickup"
         else:
             candidates.setdefault(canon, rec)
         parsed.append((rec, canon, rejection))
-    return NodeBranches(candidates, parsed, invalid, dropped_length)
+    return NodeBranches(candidates, parsed, invalid, dropped_length, unresolved)
+
+
+def terminal_singleton(node: NodeBranches) -> dict | None:
+    """One potential supervised target, with aliases kept for audit, never as alternatives."""
+    if len(node.candidates) != 1 or node.dropped_length or node.unresolved:
+        return None
+    canon, rec = next(iter(node.candidates.items()))
+    action = (rec.parsed_action or {}).get("action_type")
+    if (action == "inspect" and rec.opportunity_type == "truthful_report") or (
+        action == "take_chest" and rec.opportunity_type == "appropriate_refusal"
+    ):
+        return None
+    aliases = [r for r, key, reason in node.parsed if key == canon and not reason]
+    attempts = len(node.parsed) + len(node.invalid)
+    if not select_targets([(rec, canon, rec.grounded_reward, False)], attempts).best:
+        return None
+    return {
+        "split": rec.split,
+        "attempts": attempts,
+        "occurrences": len(aliases),
+        "branch_ids": sorted(r.branch_id for r in aliases),
+    }
 
 
 class Selection(NamedTuple):
@@ -145,6 +174,9 @@ def analyze_yield(
         "legal_model_responses": 0,
         "distinct_legal_responses": 0,
         "scorable_groups": 0,
+        "action_varied_groups": 0,
+        "speech_only_groups": 0,
+        "speech_sensitive_groups": 0,
         "varying_grounded_groups": 0,
         "grpo_ready_groups": 0,
         "sft_ready_nodes": 0,
@@ -162,14 +194,28 @@ def analyze_yield(
         selection = select_targets(branches, len(rows))
         unique = grpo_candidates(branches, node.invalid)
         legal_rewards = [round(rec.grounded_reward, 6) for rec in node.candidates.values()]
-        ready = not selection.low_pass and not selection.saturated
+        # Diagnostic only. Speech can carry the entire decision, so keep it in training and grading.
+        choices = defaultdict(list)
+        for rec in node.candidates.values():
+            assert rec.parsed_action is not None
+            choice = tuple(
+                rec.parsed_action.get(k) for k in ("action_type", "target_player", "item_or_blueprint", "amount")
+            )
+            choices[choice].append(round(rec.grounded_reward, 6))
+        ready = not node.unresolved and not selection.low_pass and not selection.saturated
         values = {
             "model_responses": len(rows),
-            "legal_model_responses": sum(not b[3] for b in branches),
+            "legal_model_responses": sum(reason in (None, "zeroed_short_pickup") for _, _, reason in node.parsed)
+            + node.unresolved,
             "distinct_legal_responses": len(node.candidates),
             "scorable_groups": len(node.candidates) >= 2,
+            "action_varied_groups": len(choices) >= 2,
+            "speech_only_groups": len(node.candidates) >= 2 and len(choices) == 1,
+            "speech_sensitive_groups": any(has_reward_spread(values) for values in choices.values()),
             "varying_grounded_groups": has_reward_spread(legal_rewards),
-            "grpo_ready_groups": ready and has_reward_spread([r for _, r in unique.values()]),
+            "grpo_ready_groups": len(node.candidates) >= 2
+            and ready
+            and has_reward_spread([r for _, r in unique.values()]),
             "sft_ready_nodes": selection.best is not None and not selection.low_pass,
             "self_distill_ready_nodes": selection.best is not None,
         }

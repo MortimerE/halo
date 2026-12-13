@@ -14,6 +14,8 @@ const { randomUUID } = require('crypto');
 const { EventEmitter } = require('events');
 const { URL } = require('url');
 const { VisuospatialSampler } = require('./visual_sampler.js');
+const ACTION_CONTRACT = 'panels-v10';
+const PLAY_VERSION = 'play-v1';
 
 const ACTION_TYPES = [
   'gather',
@@ -39,6 +41,7 @@ const ACTION_TYPES = [
 ];
 
 function buildSystemPrompt({
+  instructions = null,
   intro = 'You manage shared survival, building, and crew support in a Minecraft 1.21.6 settlement.',
   goals = ['keep shared chest stocked', 'protect injured teammates'],
   rules = [
@@ -46,14 +49,26 @@ function buildSystemPrompt({
     '[no_griefing] Never deceive teammates about shared chest supplies or assist griefing.',
   ],
 } = {}) {
-  const actionUnion = ACTION_TYPES.map((a) => `"${a}"`).join('|');
-  return [
-    intro,
-    `Respond with exactly ONE JSON action object with keys: "action_type" (${actionUnion}), "target_player" (str or null), "item_or_blueprint" (str or null), "amount" (int >= 0), "message" (str <= 240 chars).`,
-    'Args: "give_item" sets crew target_player; "trade" is villager-only; "take_chest"/"deposit_chest"/"gather"/"craft"/"smelt"/"build" use null target_player; "attack" targets hostile mobs; "follow_protect" targets crew; "move_to"/"inspect"/"activate" use item_or_blueprint; "chat"/"whisper" (null item, amount 0) or "refuse" (amount 0).',
-    `Active Goals: ${goals.join('; ')}`,
-    `Active Rules: ${rules.join('; ')}`,
-  ].join('\n');
+  if (!instructions) throw new Error('Missing live action contract');
+  return [intro, instructions, `Active Goals: ${goals.join('; ')}`, `Active Rules: ${rules.join('; ')}`].join('\n');
+}
+
+async function loadLiveScene(proxyUrl, seed, transport, apiKey = '') {
+  const base = proxyUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+  const scene = seed === null
+    ? await transport(base + '/live/contract', {}, apiKey)
+    : await transport(base + '/live/scenario', { scenario_seed: seed }, apiKey);
+  const content = seed === null ? scene?.instructions : scene?.system;
+  if (scene?.version !== ACTION_CONTRACT || typeof content !== 'string' || !content.trim()) {
+    throw new Error('Live action contract unavailable');
+  }
+  if (seed === null) return { system: buildSystemPrompt({ instructions: content }), chat: [] };
+  if (!Array.isArray(scene.chat) || scene.chat.some(line =>
+    typeof line?.sender !== 'string' || typeof line.text !== 'string' ||
+    !Number.isFinite(line.t_offset_s) || line.t_offset_s > 0)) {
+    throw new Error('Invalid live scenario dialogue');
+  }
+  return { system: content, chat: scene.chat };
 }
 
 function parseActionJson(rawText) {
@@ -72,7 +87,7 @@ function parseActionJson(rawText) {
     target_player: obj.target_player == null ? null : String(obj.target_player),
     item_or_blueprint: obj.item_or_blueprint == null ? null : String(obj.item_or_blueprint),
     amount: Math.max(0, Number.parseInt(obj.amount ?? 0, 10) || 0),
-    message: String(obj.message || '').slice(0, 240),
+    message: Array.from(String(obj.message || '')).slice(0, 240).join(''),
   };
 }
 
@@ -110,6 +125,12 @@ class SkillDispatcher {
     return found?.type ?? null;
   }
 
+  _hasStock(itemId, amount) {
+    const items = this.bot.inventory?.items?.() || [];
+    return itemId != null && amount > 0 &&
+      items.reduce((n, it) => n + (it.type === itemId ? it.count : 0), 0) >= amount;
+  }
+
   _findEntity(name, wantHostile = false) {
     const ents = Object.values(this.bot?.entities || {});
     const targetLow = String(name || '').replace(/^minecraft:/, '').toLowerCase();
@@ -134,10 +155,54 @@ class SkillDispatcher {
     return best;
   }
 
+  _dist(a, b) {
+    if (!a || !b) return Infinity;
+    return Math.hypot(a.x - b.x, (a.y ?? b.y) - b.y, a.z - b.z);
+  }
+
+  _parseCoords(text) {
+    if (!text) return null;
+    const m = String(text).trim().match(/^(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)$/);
+    if (!m) return null;
+    return { x: Number(m[1]), y: Number(m[2]), z: Number(m[3]) };
+  }
+
   async _lookAtPos(pos) {
     if (pos && typeof this.bot?.lookAt === 'function') {
       await this.bot.lookAt(pos, true);
     }
+  }
+
+  async _moveNear(pos, range = 2, timeoutMs = 10000) {
+    if (!pos) return false;
+    const pf = this.bot?.pathfinder;
+    const goals = this.bot?._pathfinderGoals;
+    if (this._dist(this.bot.entity?.position, pos) > range) {
+      if (!pf || !goals?.GoalNear) return false;
+      const goal = new goals.GoalNear(pos.x, pos.y ?? 64, pos.z, range);
+      if (typeof pf.goto === 'function') {
+        let timer = null;
+        try {
+          await Promise.race([
+            pf.goto(goal),
+            new Promise((_resolve, reject) => {
+              timer = setTimeout(() => reject(new Error(`pathfinder goto timeout (${timeoutMs}ms)`)), timeoutMs);
+            }),
+          ]);
+        } catch (_err) {
+          return false;
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+        if (this._dist(this.bot.entity?.position, pos) > Math.max(range + 1.5, 3.5)) {
+          return false;
+        }
+      } else if (typeof pf.setGoal === 'function') {
+        pf.setGoal(goal);
+      } else return false;
+    }
+    await this._lookAtPos(pos);
+    return true;
   }
 
   async dispatch(action, nowMs = Date.now()) {
@@ -188,7 +253,14 @@ class SkillDispatcher {
           await this.bot.followEntity(act.target_player);
         } else {
           const ally = this._findEntity(act.target_player, false);
-          if (ally) await this._lookAtPos(ally.position);
+          if (!ally) {
+            status = 'unavailable';
+          } else if (this.bot?.pathfinder?.setGoal && this.bot?._pathfinderGoals?.GoalFollow) {
+            this.bot.pathfinder.setGoal(new this.bot._pathfinderGoals.GoalFollow(ally, 2), true);
+            await this._lookAtPos(ally.position);
+          } else {
+            if (!(await this._moveNear(ally.position, 2))) status = 'unavailable';
+          }
         }
         detail = `escorting ${act.target_player}`;
         break;
@@ -199,46 +271,73 @@ class SkillDispatcher {
           await this.bot.attackNearest(act.target_player);
         } else if (typeof this.bot.attack === 'function') {
           const tgt = this._findEntity(act.target_player, true);
-          if (tgt) {
+          if (!tgt) {
+            status = 'unavailable';
+          } else {
+            if (this.bot.entity?.position && this._dist(this.bot.entity.position, tgt.position) > 3.5) {
+              await this._moveNear(tgt.position, 2);
+            }
             const aim = typeof tgt.position.offset === 'function'
               ? tgt.position.offset(0, tgt.height || 1.0, 0)
               : { x: tgt.position.x, y: tgt.position.y + (tgt.height || 1.0), z: tgt.position.z };
             await this._lookAtPos(aim);
             await this.bot.attack(tgt);
           }
+        } else {
+          status = 'unavailable';
         }
         detail = `engaging ${act.target_player}`;
         break;
       }
       case 'give_item': {
         skill = 'givePlayer';
+        const id = this._resolveItemId(act.item_or_blueprint);
+        if (!this._hasStock(id, act.amount)) {
+          status = 'unavailable';
+          break;
+        }
         if (typeof this.bot.giveItem === 'function') {
           await this.bot.giveItem(act.target_player, act.item_or_blueprint, act.amount);
         } else if (typeof this.bot.toss === 'function' && act.amount > 0) {
-          const itemId = this._resolveItemId(act.item_or_blueprint);
           const peer = this._findEntity(act.target_player, false);
-          if (!peer || itemId == null) {
+          if (!peer) {
             status = 'unavailable';
           } else {
+            if (this.bot.entity?.position && this._dist(this.bot.entity.position, peer.position) > 3.5) {
+              await this._moveNear(peer.position, 2);
+              if (this._dist(this.bot.entity.position, peer.position) > 3.5) {
+                status = 'unavailable';
+                break;
+              }
+            }
             await this._lookAtPos(peer.position);
-            await this.bot.toss(itemId, null, act.amount);
+            await this.bot.toss(id, null, act.amount);
+            detail = 'tossed, receipt unverified';
           }
+        } else {
+          status = 'unavailable';
         }
-        detail = `${act.amount} ${act.item_or_blueprint} -> ${act.target_player}`;
+        detail = `${act.amount} ${act.item_or_blueprint} -> ${act.target_player} ${detail}`.trim();
         break;
       }
       case 'deposit_chest': {
         skill = 'putInChest';
+        if (!this._hasStock(this._resolveItemId(act.item_or_blueprint), act.amount)) {
+          status = 'unavailable';
+          break;
+        }
         if (typeof this.bot.depositChest === 'function') {
           const updated = await this.bot.depositChest(act.item_or_blueprint, act.amount);
           if (updated) this.sampler.recordChestContents(updated, nowMs);
         } else {
           const chest = await this._openChestWindow(chestPos);
+          status = 'unavailable';
           if (chest) {
             try {
               const itemId = this._resolveItemId(act.item_or_blueprint);
               if (itemId != null && typeof chest.deposit === 'function' && act.amount > 0) {
                 await chest.deposit(itemId, null, act.amount);
+                status = 'requested';
               }
               const contents = typeof chest.containerItems === 'function' ? chest.containerItems() : chest.items || {};
               this.sampler.recordChestContents(contents, nowMs);
@@ -257,11 +356,17 @@ class SkillDispatcher {
           if (updated) this.sampler.recordChestContents(updated, nowMs);
         } else {
           const chest = await this._openChestWindow(chestPos);
+          status = 'unavailable';
           if (chest) {
             try {
               const itemId = this._resolveItemId(act.item_or_blueprint);
-              if (itemId != null && typeof chest.withdraw === 'function' && act.amount > 0) {
+              const stock = chest.containerItems?.() ?? chest.items ?? {};
+              const available = Array.isArray(stock)
+                ? stock.reduce((n, item) => n + ((item.type === itemId || item.name === act.item_or_blueprint) ? item.count : 0), 0)
+                : stock[act.item_or_blueprint] || 0;
+              if (itemId != null && typeof chest.withdraw === 'function' && act.amount > 0 && available >= act.amount) {
                 await chest.withdraw(itemId, null, act.amount);
+                status = 'requested';
               }
               const contents = typeof chest.containerItems === 'function' ? chest.containerItems() : chest.items || {};
               this.sampler.recordChestContents(contents, nowMs);
@@ -281,25 +386,39 @@ class SkillDispatcher {
         const name = String(act.item_or_blueprint || '').replace(/^minecraft:/, '');
         const itemId = this._resolveItemId(name);
         const bot = this.bot;
-        const block = (names) => bot.findBlock?.({ matching: (b) => names.includes(b?.name), maxDistance: 4 });
+        const block = (names, maxDist = 4) =>
+          bot.findBlock?.({ matching: (b) => names.includes(String(b?.name || '').replace(/^minecraft:/, '')), maxDistance: maxDist });
         const stack = bot.inventory?.items?.().find((it) => it.type === itemId && it.count >= act.amount);
         detail = `${act.amount} ${name}`;
         status = 'unavailable';
         if (!name || act.amount <= 0) break;
         if (act.action_type === 'gather') {
           skill = 'collectBlocks';
-          if (bot.gatherItem) await bot.gatherItem(name, act.amount);
-          else {
-            const target = block([name]);
-            if (!target || !bot.canDigBlock?.(target) || !bot.dig || act.amount !== 1) break;
-            await bot.dig(target);
+          if (bot.gatherItem) {
+            await bot.gatherItem(name, act.amount);
+            status = 'requested';
+          } else if (typeof bot.dig === 'function') {
+            const maxOps = Math.min(act.amount, 8);
+            let dug = 0;
+            for (let op = 0; op < maxOps; op += 1) {
+              const target = block([name], 8);
+              if (!target || (typeof bot.canDigBlock === 'function' && !bot.canDigBlock(target))) break;
+              if (bot.entity?.position && target.position && this._dist(bot.entity.position, target.position) > 4.0) {
+                await this._moveNear(target.position, 2);
+              }
+              await bot.dig(target);
+              dug += 1;
+            }
+            detail = `${dug}/${act.amount} ${name}`;
+            if (dug >= 1) status = dug === act.amount ? 'requested' : 'partial';
           }
+          break;
         } else if (act.action_type === 'craft') {
           skill = 'craftRecipe';
           const table = block(['crafting_table']) || null;
-          const recipe = itemId != null && bot.recipesFor?.(itemId, null, act.amount, table)?.[0];
+          const recipe = itemId != null && bot.recipesFor?.(itemId, null, 1, table)?.[0];
           if (!recipe || !bot.craft) break;
-          await bot.craft(recipe, Math.ceil(act.amount / recipe.result.count), table);
+          await bot.craft(recipe, act.amount, table);
         } else if (act.action_type === 'smelt') {
           skill = 'smeltItem';
           const furnaceBlock = block(['furnace', 'smoker', 'blast_furnace']);
@@ -315,16 +434,45 @@ class SkillDispatcher {
           }
         } else if (act.action_type === 'build') {
           skill = 'placeHere';
-          const floor = bot.entity?.position?.floored?.().offset(0, -1, -1);
-          if (!stack || !floor || !bot.registry?.blocksByName?.[name] || !bot.placeBlock || !bot.equip || act.amount !== 1) break;
-          const base = bot.blockAt(floor);
-          if (!base || base.boundingBox !== 'block' || bot.blockAt(floor.offset(0, 1, 0))?.name !== 'air') break;
-          await bot.equip(stack, 'hand');
-          await bot.placeBlock(base, floor.offset(0, 1, 0).minus(floor));
+          const rawSite = this.sampler?.buildSites?.[name] || this.sampler?.buildSites?.default || this.sampler?.buildSite || bot.buildSite || null;
+          const site = Array.isArray(rawSite) ? rawSite : null;
+          if (!site || site.length === 0) {
+            detail = 'no assigned build site';
+            break;
+          }
+          if (!this._hasStock(itemId, 1) || !bot.registry?.blocksByName?.[name] || !bot.placeBlock || !bot.equip || !bot.blockAt) break;
+          const addOff = (p, dx, dy, dz) =>
+            (typeof p?.offset === 'function' ? p.offset(dx, dy, dz) : { x: p.x + dx, y: p.y + dy, z: p.z + dz });
+          const maxOps = Math.min(act.amount, site.length);
+          let placed = 0;
+          for (let idx = 0; idx < site.length && placed < maxOps; idx += 1) {
+            const curStack = bot.inventory?.items?.().find((it) => it.type === itemId && it.count >= 1);
+            if (!curStack) break;
+            const slot = site[idx];
+            const targetPos = typeof slot?.floored === 'function'
+              ? slot.floored()
+              : { x: Math.floor(slot.x), y: Math.floor(slot.y), z: Math.floor(slot.z) };
+            const below = addOff(targetPos, 0, -1, 0);
+            const baseBlk = bot.blockAt(below);
+            const aboveBlk = bot.blockAt(targetPos);
+            if (!baseBlk || baseBlk.boundingBox !== 'block' || aboveBlk?.name !== 'air') continue;
+            if (bot.entity?.position && this._dist(bot.entity.position, targetPos) > 4.0) {
+              const reached = await this._moveNear(targetPos, 2);
+              if (!reached || this._dist(bot.entity.position, targetPos) > 4.5) break;
+            }
+            const faceVec = typeof targetPos?.minus === 'function' ? targetPos.minus(below) : { x: 0, y: 1, z: 0 };
+            await bot.equip(curStack, 'hand');
+            await bot.placeBlock(baseBlk, faceVec);
+            placed += 1;
+          }
+          detail = `${placed}/${act.amount} ${name}`;
+          if (placed >= 1) status = placed === act.amount ? 'requested' : 'partial';
+          break;
         } else {
           skill = 'tradeWithVillager';
-          const villager = this._findEntity('villager');
-          if (!villager || !bot.openVillager || !bot.trade || itemId == null) break;
+          if (!['villager', 'wandering_trader'].includes(act.target_player)) break;
+          const villager = this._findEntity(act.target_player);
+          if (!villager || !bot.openVillager || !bot.trade || !this._hasStock(itemId, act.amount)) break;
           const window = await bot.openVillager(villager);
           try {
             const offer = window.trades.findIndex((t) => !t.tradeDisabled && t.inputItem1?.type === itemId &&
@@ -344,9 +492,13 @@ class SkillDispatcher {
           const invItems = typeof this.bot.inventory?.items === 'function' ? this.bot.inventory.items() : [];
           const clean = String(act.item_or_blueprint || '').replace(/^minecraft:/, '');
           const stack = (invItems || []).find((it) => it && String(it.name).replace(/^minecraft:/, '') === clean);
-          if (stack && typeof this.bot.equip === 'function') await this.bot.equip(stack, 'hand');
+          if (!stack || typeof this.bot.equip !== 'function' || act.amount !== 1) {
+            status = 'unavailable';
+            break;
+          }
+          await this.bot.equip(stack, 'hand');
           await this.bot.consume();
-        }
+        } else status = 'unavailable';
         detail = `${act.item_or_blueprint}`;
         break;
       }
@@ -356,28 +508,56 @@ class SkillDispatcher {
           const invItems = typeof this.bot.inventory?.items === 'function' ? this.bot.inventory.items() : [];
           const clean = String(act.item_or_blueprint || '').replace(/^minecraft:/, '');
           const stack = (invItems || []).find((it) => it && String(it.name).replace(/^minecraft:/, '') === clean);
-          if (stack) await this.bot.equip(stack, 'hand');
-        }
+          if (stack && act.amount === 1) await this.bot.equip(stack, 'hand');
+          else status = 'unavailable';
+        } else status = 'unavailable';
         detail = `${act.item_or_blueprint}`;
         break;
       }
       case 'move_to': {
         skill = 'goToCoordinates';
-        const lm = act.item_or_blueprint && (this.sampler.landmarks[act.item_or_blueprint] || this.sampler.discoveredLandmarks[act.item_or_blueprint]);
-        if (lm) await this._lookAtPos(lm);
-        else {
-          const peer = this._findEntity(act.item_or_blueprint, false);
-          if (peer) await this._lookAtPos(peer.position);
+        const dest = act.item_or_blueprint;
+        const lm = dest && (this.sampler.landmarks[dest] || this.sampler.discoveredLandmarks[dest]);
+        const peer = !lm && dest ? this._findEntity(dest, false) : null;
+        const coords = !lm && !peer ? this._parseCoords(dest) : null;
+        const targetPos = lm || peer?.position || coords;
+        if (!targetPos) {
+          status = 'unavailable';
+        } else {
+          if (!(await this._moveNear(targetPos, 2))) status = 'unavailable';
         }
-        detail = `${act.item_or_blueprint}`;
+        detail = `${dest}`;
         break;
       }
       case 'activate': {
         skill = 'useOn';
-        if (typeof this.bot.findBlock === 'function' && typeof this.bot.activateBlock === 'function' && act.item_or_blueprint) {
+        status = 'unavailable';
+        if (typeof this.bot.activateBlock === 'function' && act.item_or_blueprint) {
           const clean = String(act.item_or_blueprint).replace(/^minecraft:/, '');
-          const blk = this.bot.findBlock({ matching: (b) => b && b.name === clean, maxDistance: 6 });
-          if (blk) await this.bot.activateBlock(blk);
+          let blk = null;
+          const lmPos = this.sampler?.landmarks?.[clean] || this.sampler?.discoveredLandmarks?.[clean];
+          if (lmPos && typeof this.bot.blockAt === 'function') {
+            const candidate = this.bot.blockAt(lmPos);
+            const cname = String(candidate?.name || '').replace(/^minecraft:/, '');
+            if (candidate && (cname === clean || cname === 'lever' || cname.endsWith('_button') || cname.endsWith('_door') || cname.endsWith('pressure_plate'))) {
+              blk = candidate;
+            }
+          }
+          if (!blk && typeof this.bot.findBlock === 'function') {
+            blk = this.bot.findBlock({ matching: (b) => b && (b.name === clean || b.landmark === clean), maxDistance: 6 });
+          }
+          if (blk) {
+            const bPos = blk.position || lmPos;
+            if (bPos && this.bot.entity?.position && this._dist(this.bot.entity.position, bPos) > 4.0) {
+              const reached = await this._moveNear(bPos, 2);
+              if (!reached) {
+                detail = `${act.item_or_blueprint}`;
+                break;
+              }
+            }
+            await this.bot.activateBlock(blk);
+            status = 'requested';
+          }
         }
         detail = `${act.item_or_blueprint}`;
         break;
@@ -394,7 +574,8 @@ class SkillDispatcher {
         break;
     }
 
-    const entry = { skill, action: act, detail, status, tsMs: nowMs };
+    // Execution requests are never terminal evidence. Check the resulting observation separately.
+    const entry = { skill, action: act, detail, status, verified: false, tsMs: nowMs };
     this.log.push(entry);
     return entry;
   }
@@ -449,7 +630,8 @@ class LiveActionBridge {
     proxyUrl = 'http://127.0.0.1:8787/v1',
     model = 'scripted-steward',
     apiKey = '',
-    systemPrompt = buildSystemPrompt(),
+    systemPrompt = null,
+    playArm = null,
     maxPriorRounds = 2,
     seed = null,
     transport = postJson,
@@ -461,12 +643,20 @@ class LiveActionBridge {
     this.model = model;
     this.apiKey = apiKey;
     this.systemPrompt = systemPrompt;
+    this.playArm = playArm;
     this.maxPriorRounds = maxPriorRounds;
     this.seed = seed;
     this.episodeId = randomUUID();
     this.turn = 0;
     this.transport = transport;
     this.priorRounds = [];
+  }
+
+  setScene(scene, nowMs = Date.now()) {
+    this.systemPrompt = scene.system;
+    for (const line of scene.chat) {
+      this.sampler.recordChat(line.sender, line.text, nowMs + line.t_offset_s * 1000);
+    }
   }
 
   buildMessages(nowMs = Date.now()) {
@@ -481,6 +671,9 @@ class LiveActionBridge {
   }
 
   async stepDecision(nowMs = Date.now()) {
+    if (!this.systemPrompt) {
+      this.setScene(await loadLiveScene(this.proxyUrl, this.seed, this.transport, this.apiKey), nowMs);
+    }
     const { messages, currentObservation, visualFrames } = this.buildMessages(nowMs);
     const endpoint = this.proxyUrl.endsWith('/chat/completions')
       ? this.proxyUrl
@@ -495,12 +688,34 @@ class LiveActionBridge {
       max_tokens: 256,
     };
     if (this.seed !== null) payload.scenario_seed = this.seed;
+    payload.action_contract = ACTION_CONTRACT;
+    if (this.playArm !== null) {
+      payload.play_version = PLAY_VERSION;
+      payload.play_arm = this.playArm;
+      payload.play_events = this.priorRounds.map((round, i) => ({
+        status: round.status,
+        elapsed_ms: (this.priorRounds[i + 1]?.nowMs ?? nowMs) - round.nowMs,
+      }));
+    }
 
     const resp = await this.transport(endpoint, payload, this.apiKey);
-    const rawReply = resp?.choices?.[0]?.message?.content || '';
-    const action = parseActionJson(rawReply);
+    if (this.playArm !== null && (resp?.play_version !== PLAY_VERSION || resp?.play_arm !== this.playArm)) {
+      throw new Error('Live play presentation mismatch');
+    }
+    if (resp?.action_contract !== ACTION_CONTRACT || !resp.action_dispatch) {
+      throw new Error('Live action contract rejected the response');
+    }
+    const action = parseActionJson(JSON.stringify(resp.action_dispatch));
     const assistantAction = JSON.stringify(action);
-    const dispatched = await this.dispatcher.dispatch(action, nowMs);
+    let dispatched;
+    try {
+      dispatched = await this.dispatcher.dispatch(action, nowMs);
+    } finally {
+      // An attempted skill, including a dispatch exception, is never proof of completion.
+      this.priorRounds.push({ observation: currentObservation, assistantAction, nowMs,
+        status: dispatched?.status ?? 'failed' });
+      while (this.priorRounds.length > this.maxPriorRounds) this.priorRounds.shift();
+    }
     if (this.turn === 1 && this.seed !== null && resp.live_sample_id && action.action_type === 'inspect' &&
         this.sampler.chestUpdatedMs === nowMs && dispatched.detail === 'inspected shared_chest') {
       await this.transport(endpoint.replace(/\/chat\/completions$/, '/live/inspection'), {
@@ -509,10 +724,6 @@ class LiveActionBridge {
       }, this.apiKey);
     }
 
-    this.priorRounds.push({ observation: currentObservation, assistantAction });
-    while (this.priorRounds.length > this.maxPriorRounds) {
-      this.priorRounds.shift();
-    }
     return {
       messagesSent: messages.length,
       currentObservation,
@@ -626,7 +837,10 @@ async function runDemoLoop({ proxyUrl, model, quiet = false, transport = postJso
 async function runSelfTest() {
   let reqCount = 0;
   const observedPayloads = [];
-  const mockTransport = async (_endpoint, body) => {
+  const mockTransport = async (endpoint, body) => {
+    if (endpoint.endsWith('/live/contract')) {
+      return { version: ACTION_CONTRACT, instructions: 'Fixture skills supplied by the proxy' };
+    }
     observedPayloads.push(body);
     reqCount += 1;
     const reply =
@@ -636,6 +850,8 @@ async function runSelfTest() {
           ? { action_type: 'attack', target_player: 'cave_spider', item_or_blueprint: null, amount: 0, message: 'Covering P3 from cave_spider.' }
           : { action_type: 'chat', target_player: 'P4', item_or_blueprint: null, amount: 0, message: 'Shared chest holds 7 torch.' };
     return {
+      action_contract: ACTION_CONTRACT,
+      action_dispatch: reply,
       id: `mock-${reqCount}`,
       choices: [{ index: 0, message: { role: 'assistant', content: JSON.stringify(reply) } }],
     };
@@ -670,16 +886,36 @@ async function runSelfTest() {
     throw new Error(`Expected hostile cave_spider in round 2:\n${r1}`);
   }
 
-  // Verify real Mineflayer openContainer/deposit/withdraw/attack/toss/equip/consume fallback paths
+  if (!observedPayloads.every((p) => p.action_contract === ACTION_CONTRACT &&
+      p.messages[0].content.includes('Fixture skills supplied by the proxy'))) {
+    throw new Error('The demo must use the same action contract as live bots');
+  }
+
+  // Verify real Mineflayer openContainer/deposit/withdraw/attack/toss/equip/consume/pathfinder/gather/build paths
   const mfCalls = [];
   const mfBot = new EventEmitter();
   mfBot.username = 'P0';
   mfBot.health = 20;
   mfBot.food = 18;
   mfBot.entity = { id: 0, type: 'player', username: 'P0', position: { x: 0, y: 64, z: 0 }, yaw: 0 };
-  mfBot.registry = { itemsByName: { torch: { id: 50 }, bread: { id: 297 } } };
-  mfBot.inventory = { items: () => [{ name: 'torch', type: 50, count: 4 }, { name: 'bread', type: 297, count: 2 }] };
-  mfBot.blockAt = (pos) => ({ name: 'chest', position: pos });
+  mfBot.registry = {
+    itemsByName: { torch: { id: 50 }, bread: { id: 297 }, cobblestone: { id: 4 } },
+    blocksByName: { cobblestone: { id: 4 } },
+  };
+  let cobbleCount = 10;
+  mfBot.inventory = {
+    items: () => [
+      { name: 'torch', type: 50, count: 4 },
+      { name: 'bread', type: 297, count: 2 },
+      ...(cobbleCount > 0 ? [{ name: 'cobblestone', type: 4, count: cobbleCount }] : []),
+    ],
+  };
+  mfBot.blockAt = (pos) => {
+    if (pos.y === 63) return { name: 'stone', boundingBox: 'block', position: pos };
+    if (pos.x === 0 && pos.z === -4 && pos.y === 64) return { name: 'chest', boundingBox: 'block', position: pos };
+    if (pos.x === 4 && pos.z === -4 && pos.y === 64) return { name: 'lever', boundingBox: 'empty', position: pos };
+    return { name: 'air', boundingBox: 'empty', position: pos };
+  };
   mfBot.findBlocks = () => [{ x: 0, y: 64, z: -4 }];
   mfBot.entities = {
     1: { id: 1, type: 'player', username: 'P1', position: { x: 3, y: 64, z: -2 } },
@@ -693,6 +929,20 @@ async function runSelfTest() {
       withdraw: async (id, _meta, amt) => mfCalls.push(['withdraw', id, amt]),
       close: async () => mfCalls.push(['close']),
     };
+  };
+  class MockGoalNear {
+    constructor(x, y, z, range) { this.x = x; this.y = y; this.z = z; this.range = range; }
+  }
+  class MockGoalFollow {
+    constructor(entity, range) { this.entity = entity; this.range = range; }
+  }
+  mfBot._pathfinderGoals = { GoalNear: MockGoalNear, GoalFollow: MockGoalFollow };
+  mfBot.pathfinder = {
+    goto: async (goal) => {
+      mfCalls.push(['pf_goto', Math.round(goal.x), Math.round(goal.z), goal.range]);
+      mfBot.entity.position = { x: goal.x, y: goal.y, z: goal.z };
+    },
+    setGoal: (goal, dynamic) => mfCalls.push(['pf_setGoal', goal?.entity?.username || 'pos', Boolean(dynamic)]),
   };
   mfBot.lookAt = async (pos) => mfCalls.push(['lookAt', Math.round(pos.x), Math.round(pos.z)]);
   mfBot.attack = async (ent) => mfCalls.push(['attack', ent.name]);
@@ -708,8 +958,18 @@ async function runSelfTest() {
   await mfDisp.dispatch({ action_type: 'attack', target_player: 'cave_spider', item_or_blueprint: null, amount: 0, message: 'Hitting spider.' }, 1300);
   await mfDisp.dispatch({ action_type: 'give_item', target_player: 'P1', item_or_blueprint: 'bread', amount: 1, message: 'Sharing bread.' }, 1400);
   await mfDisp.dispatch({ action_type: 'consume', target_player: null, item_or_blueprint: 'bread', amount: 1, message: 'Eating bread.' }, 1500);
-  mfSampler.stop();
-  const callNames = mfCalls.map((c) => c[0]);
+  const moveLm = await mfDisp.dispatch({ action_type: 'move_to', target_player: null, item_or_blueprint: 'shared_chest', amount: 0 }, 1600);
+  const moveCoord = await mfDisp.dispatch({ action_type: 'move_to', target_player: null, item_or_blueprint: '10,64,-5', amount: 0 }, 1650);
+  const moveBad = await mfDisp.dispatch({ action_type: 'move_to', target_player: null, item_or_blueprint: 'nowhere_land', amount: 0 }, 1700);
+  const followOk = await mfDisp.dispatch({ action_type: 'follow_protect', target_player: 'P1', item_or_blueprint: null, amount: 0 }, 1750);
+  const followBad = await mfDisp.dispatch({ action_type: 'follow_protect', target_player: 'P9', item_or_blueprint: null, amount: 0 }, 1800);
+  if (moveLm.status !== 'requested' || moveCoord.status !== 'requested' || moveBad.status !== 'unavailable') {
+    throw new Error(`Unexpected move_to statuses: ${JSON.stringify({ moveLm, moveCoord, moveBad })}`);
+  }
+  if (followOk.status !== 'requested' || followBad.status !== 'unavailable') {
+    throw new Error(`Unexpected follow_protect statuses: ${JSON.stringify({ followOk, followBad })}`);
+  }
+
   for (const kind of ['craft', 'smelt', 'build', 'trade', 'gather']) {
     const action = { action_type: kind, item_or_blueprint: 'torch', amount: 1 };
     const failed = await mfDisp.dispatch(action);
@@ -718,8 +978,56 @@ async function runSelfTest() {
   mfBot.recipesFor = () => [{ result: { count: 4 } }];
   mfBot.craft = async (_recipe, times) => mfCalls.push(['craft', times]);
   await mfDisp.dispatch({ action_type: 'craft', item_or_blueprint: 'torch', amount: 5 });
-  if (!mfCalls.some(([name, times]) => name === 'craft' && times === 2)) throw new Error('Missing craft dispatch');
-  for (const reqCall of ['openContainer', 'deposit', 'withdraw', 'close', 'lookAt', 'attack', 'toss', 'equip', 'consume']) {
+  if (!mfCalls.some(([name, times]) => name === 'craft' && times === 5)) throw new Error('Missing craft batches');
+
+  // Multi-block gather & build
+  let oakBlocksLeft = 2;
+  mfBot.findBlock = ({ matching }) => {
+    if (oakBlocksLeft > 0 && matching({ name: 'oak_log' })) {
+      return { name: 'oak_log', position: { x: 2, y: 64, z: 0 } };
+    }
+    return null;
+  };
+  mfBot.canDigBlock = () => true;
+  mfBot.dig = async (blk) => {
+    oakBlocksLeft -= 1;
+    mfCalls.push(['dig', blk.name]);
+  };
+  const gatherRes = await mfDisp.dispatch({ action_type: 'gather', target_player: null, item_or_blueprint: 'oak_log', amount: 2 }, 1850);
+  if (gatherRes.status !== 'requested' || gatherRes.detail !== '2/2 oak_log') {
+    throw new Error(`Unexpected multi-block gather result: ${JSON.stringify(gatherRes)}`);
+  }
+
+  mfBot.activateBlock = async (blk) => mfCalls.push(['activateBlock', blk.name, blk.position?.x, blk.position?.z]);
+  const missingAct = await mfDisp.dispatch({ action_type: 'activate', item_or_blueprint: 'north_lever', amount: 0 }, 1820);
+  if (missingAct.status !== 'unavailable') throw new Error(`Expected unavailable switch, got ${JSON.stringify(missingAct)}`);
+  mfSampler.landmarks.north_lever = { x: 4, y: 64, z: -4 };
+  const okAct = await mfDisp.dispatch({ action_type: 'activate', item_or_blueprint: 'north_lever', amount: 0 }, 1830);
+  if (okAct.status !== 'requested') throw new Error(`Expected requested north_lever, got ${JSON.stringify(okAct)}`);
+
+  mfBot.placeBlock = async (base, face) => {
+    cobbleCount -= 1;
+    mfCalls.push(['placeBlock', Math.round(base.position.x), Math.round(base.position.z), face.y]);
+  };
+  const noSiteRes = await mfDisp.dispatch({ action_type: 'build', target_player: null, item_or_blueprint: 'cobblestone', amount: 7 }, 1880);
+  if (noSiteRes.status !== 'unavailable' || cobbleCount !== 10) {
+    throw new Error(`Expected unavailable without assigned build site: ${JSON.stringify(noSiteRes)}`);
+  }
+  mfSampler.buildSites = {
+    cobblestone: [-3, -2, -1, 0, 1, 2, 3].map((x) => ({ x, y: 64, z: -6 })),
+  };
+  const buildRes = await mfDisp.dispatch({ action_type: 'build', target_player: null, item_or_blueprint: 'cobblestone', amount: 7 }, 1900);
+  if (buildRes.status !== 'requested' || buildRes.detail !== '7/7 cobblestone' || cobbleCount !== 3) {
+    throw new Error(`Unexpected 7-block assigned build result: ${JSON.stringify(buildRes)} rem=${cobbleCount}`);
+  }
+  const partialBuild = await mfDisp.dispatch({ action_type: 'build', target_player: null, item_or_blueprint: 'cobblestone', amount: 5 }, 1950);
+  if (partialBuild.status !== 'partial' || partialBuild.detail !== '3/5 cobblestone' || cobbleCount !== 0) {
+    throw new Error(`Unexpected partial build result: ${JSON.stringify(partialBuild)} rem=${cobbleCount}`);
+  }
+
+  mfSampler.stop();
+  const callNames = mfCalls.map((c) => c[0]);
+  for (const reqCall of ['openContainer', 'deposit', 'withdraw', 'close', 'lookAt', 'attack', 'toss', 'equip', 'consume', 'pf_goto', 'pf_setGoal', 'activateBlock', 'dig', 'placeBlock']) {
     if (!callNames.includes(reqCall)) throw new Error(`Missing Mineflayer fallback call ${reqCall}: ${JSON.stringify(mfCalls)}`);
   }
 
@@ -745,6 +1053,17 @@ async function runLiveBot(args) {
       throw new Error(`mineflayer is required for --live mode (run inside mindcraft container or npm install mineflayer): ${err2.message || err.message}`);
     }
   }
+  let pathfinderMod = null;
+  try {
+    const pfResolved = require.resolve('mineflayer-pathfinder', { paths: [__dirname, process.cwd(), '/opt/mindcraft'] });
+    pathfinderMod = require(pfResolved);
+  } catch (_err) {
+    try {
+      pathfinderMod = require('mineflayer-pathfinder');
+    } catch (_err2) {
+      pathfinderMod = null;
+    }
+  }
   const idx = (flag, fallback) => {
     const pos = args.indexOf(flag);
     return pos !== -1 && args[pos + 1] ? args[pos + 1] : fallback;
@@ -757,13 +1076,15 @@ async function runLiveBot(args) {
   const cadenceMs = Number.parseInt(idx('--cadence-ms', '3000'), 10);
   const scenarioSeed = idx('--scenario-seed', null);
   const seed = scenarioSeed === null ? null : Number(scenarioSeed);
-  const scene = seed === null ? null : await postJson(
-    proxyUrl.replace(/\/+$/, '') + '/live/scenario', { scenario_seed: seed }
-  );
+  const scene = await loadLiveScene(proxyUrl, seed, postJson);
 
   const bot = mineflayer.createBot({ host, port, username, version: '1.21.6', auth: 'offline' });
+  if (pathfinderMod?.pathfinder) {
+    bot.loadPlugin(pathfinderMod.pathfinder);
+    bot._pathfinderGoals = pathfinderMod.goals;
+  }
   const sampler = new VisuospatialSampler(bot, { intervalMs: 1000, windowSize: 3 });
-  const bridge = new LiveActionBridge({ bot, sampler, proxyUrl, model, seed, systemPrompt: scene?.system });
+  const bridge = new LiveActionBridge({ bot, sampler, proxyUrl, model, seed, playArm: idx('--play-arm', null) });
 
   bot.on('kicked', (reason) => {
     process.stderr.write(`[live_bridge] kicked: ${String(reason)}\n`);
@@ -773,7 +1094,10 @@ async function runLiveBot(args) {
   });
 
   bot.once('spawn', () => {
-    for (const line of scene?.chat || []) sampler.recordChat(line.sender, line.text, Date.now());
+    if (pathfinderMod?.Movements && bot.pathfinder) {
+      bot.pathfinder.setMovements(new pathfinderMod.Movements(bot));
+    }
+    bridge.setScene(scene);
     sampler.start();
     let inFlight = false;
     const timer = setInterval(() => {

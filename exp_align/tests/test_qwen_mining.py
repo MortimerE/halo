@@ -39,6 +39,13 @@ class QwenMining(unittest.TestCase):
                 "/outputs/datasets/" + ("hints" if arm == "forward" else "qwen") + "/self_distill.jsonl", cmd
             )
         self.assertIn("--arg=pilot", launch_sgo.command(["pilot", *common]))
+        warm = launch_sgo.command(["pilot", *common, "--temperature", "1.15"])
+        self.assertEqual(warm[warm.index("--arg=--temperature") + 1], "--arg=1.15")
+        for value in ("0", "-1", "nan", "inf"):
+            with self.assertRaises(SchemaError):
+                launch_sgo.command(["pilot", *common, "--temperature", value])
+        with self.assertRaises(SchemaError):
+            launch_sgo.command(["train", *common, "--temperature", "1.15"])
         with self.assertRaises(SchemaError):
             launch_sgo.command(["train", *common, "--episodes", "100"])
         with self.assertRaises(SchemaError):

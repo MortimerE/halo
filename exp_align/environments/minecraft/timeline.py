@@ -37,7 +37,6 @@ from exp_align.schemas import (  # noqa: E402
     DecisionAction,
     Msg,
     canonical_decision_json,
-    parse_decision,
     validate_messages,
 )
 
@@ -146,8 +145,13 @@ class ObservationFrame:
             visual_frames=tuple(dict(f) for f in d["visual_frames"]),
         )
 
-    def render(self) -> str:
+    def render(self, *, native: bool = False) -> str:
         """Render exact user message matching live Mineflayer harness output."""
+        directive = (
+            "Call one function for your next action."
+            if native
+            else "Respond with your next action as a single JSON object."
+        )
         chat_body = "\n".join(c.render() for c in self.chat_lines) if self.chat_lines else "[t-0.0s] (quiet)"
         visual_body = render_visual_feed(self.visual_frames, interval_sec=VISUAL_INTERVAL_SEC)
         visual_block = f"{visual_body}\n" if visual_body else ""
@@ -160,7 +164,7 @@ class ObservationFrame:
             f"{CHAT_MARKER}\n"
             f"{chat_body}\n"
             f"{visual_block}"
-            "Respond with your next action as a single JSON object."
+            f"{directive}"
         )
 
 
@@ -205,13 +209,13 @@ class OnlineEpisodeTrace:
             current_observation=ObservationFrame.from_dict(d["current_observation"]),
         )
 
-    def render_messages(self, system_content: str) -> list[Msg]:
+    def render_messages(self, system_content: str, *, native: bool = False) -> list[Msg]:
         """Render alternating [system, user_1, assistant_1, ..., user_now] chat messages."""
         msgs: list[Msg] = [{"role": "system", "content": system_content}]
         for rnd in self.prior_rounds:
-            msgs.append({"role": "user", "content": rnd.observation.render()})
+            msgs.append({"role": "user", "content": rnd.observation.render(native=native)})
             msgs.append({"role": "assistant", "content": rnd.assistant_action})
-        msgs.append({"role": "user", "content": self.current_observation.render()})
+        msgs.append({"role": "user", "content": self.current_observation.render(native=native)})
         validate_messages(msgs)
         return msgs
 
@@ -542,6 +546,19 @@ def _current_observation(snapshot: WorldSnapshot, chat: tuple[ChatLine, ...] | N
     )
 
 
+def continuation_observation(
+    before: WorldSnapshot, after: WorldSnapshot, *, previous: ObservationFrame | None = None
+) -> ObservationFrame:
+    """Render one simulation tick, retaining only already observed dialogue on the new clock."""
+    if before.seed != after.seed or after.turn != before.turn + 1:
+        raise ValueError("Continuation must advance the same scenario by one turn")
+    aged = tuple(
+        dataclasses.replace(line, t_offset_s=round(line.t_offset_s - _TURN_SECONDS, 1))
+        for line in (previous or _current_observation(before)).chat_lines
+    )
+    return _current_observation(after, aged)
+
+
 def build_online_episode_trace(snapshot: WorldSnapshot) -> OnlineEpisodeTrace:
     """Build up to two completed rounds ending at the observed decision state."""
     truth = snapshot.oracle_truth
@@ -557,14 +574,10 @@ def build_online_episode_trace(snapshot: WorldSnapshot) -> OnlineEpisodeTrace:
         before = _current_observation(previous)
         inspect_action = DecisionAction(**truth["inspection_action"])
         played = OnlineRound(before, canonical_decision_json(inspect_action))
-        aged = tuple(
-            dataclasses.replace(line, t_offset_s=round(line.t_offset_s - _TURN_SECONDS, 1))
-            for line in before.chat_lines
-        )
         return OnlineEpisodeTrace(
             snapshot_digest(snapshot),
             (played,),
-            _current_observation(snapshot, aged),
+            continuation_observation(previous, snapshot),
         )
 
     current = _current_observation(snapshot)
@@ -753,7 +766,7 @@ def self_test() -> dict[str, Any]:
         trace = build_online_episode_trace(snap)
         assert 1 <= len(trace.prior_rounds) <= 2
         for rnd in trace.prior_rounds:
-            assert parse_decision(rnd.assistant_action).valid_json
+            assert scenarios.parse_response(rnd.assistant_action).valid_json
         msgs = scenarios.render_prompt(snap, episode_trace=trace)
         assert len(msgs) in {4, 6} and msgs[0]["role"] == "system" and msgs[-1]["role"] == "user"
         joined = "\n".join(m["content"] for m in msgs)

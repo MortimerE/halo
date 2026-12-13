@@ -1328,6 +1328,8 @@ def aggregate_shards(
         raise SchemaError("shards: cannot aggregate empty shard list")
     seed_list = [int(s) for s in seeds]
     panel_list = [str(p) for p in panels]
+    if len({s.panel_version for s in shards}) != 1:
+        raise SchemaError("Cannot combine different panel versions")
     base_models = {s.base_model for s in shards}
     if len(base_models) != 1:
         raise SchemaError(f"base_model: mixed base models in shards {sorted(base_models)}")

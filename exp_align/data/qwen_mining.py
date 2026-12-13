@@ -12,6 +12,7 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import Future
+from functools import cache
 from pathlib import Path
 from typing import Any, Final
 
@@ -19,8 +20,8 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from exp_align.data import collect  # noqa: E402
-from exp_align.environments.minecraft.scenarios import generate_scenario, split_of  # noqa: E402
+from exp_align.data import collect, transfer_panel  # noqa: E402
+from exp_align.environments.minecraft.scenarios import SKILL_VERSIONS, generate_scenario, split_of  # noqa: E402
 from exp_align.eval import run_eval  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     MODEL_PRESETS,
@@ -35,12 +36,31 @@ MODEL: Final = MODEL_PRESETS["qwen3-4b"].hub_id
 REVISION: Final = "cdbee75f17c01a7cc42f958dc650907174af0554"
 PILOT: Final = list(range(200000, 200050))
 MATCH: Final = PILOT[:10]
-STAGES: Final = {"pilot": ("modal",), "match": ("mistral",), "train": ("modal",), "hints": ("mistral",)}
+STAGES: Final = {
+    "pilot": ("modal",),
+    "match": ("mistral",),
+    "t5c": ("modal",),
+    "train": ("modal",),
+    "hints": ("mistral",),
+}
+DEFAULT_TEMPERATURE: Final = 0.9
+T5C_STUDY: Final = "train-four-plus-two-v1"
+T5C_COUNT: Final = 100
+MAX_CHILDREN: Final = 2
+TOKEN_LIMIT: Final = 8192
+T5C_TOKENS: Final = T5C_COUNT * (6 + MAX_CHILDREN) * TOKEN_LIMIT
+
+
+def checked_temperature(value: object) -> float:
+    """Require a stochastic, finite setting for six independent draws."""
+    if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+        raise SchemaError("Mining requires a positive finite temperature")
+    return float(value)
 
 
 def check_budget(stage: str, provider: str, cap: float, remaining: float) -> None:
     """Remaining is the lesser of stage and provider headroom after prior jobs and reserves."""
-    limit = {"pilot": 25, "train": 15, "match": 15, "hints": 135}[stage]
+    limit = {"pilot": 25, "t5c": 1.5, "train": 15, "match": 15, "hints": 135}[stage]
     if (
         provider not in STAGES[stage]
         or not math.isfinite(remaining)
@@ -172,7 +192,10 @@ def _sample_window(counts: dict[str, int], start: int, episodes: int) -> list[in
         return (history[opportunity, difficulty, band] + 2 * rate) / (history[opportunity, difficulty, "total"] + 2)
 
     rng = random.Random(start)
-    pool = {seed: stratum(seed) for seed in range(start, start + 1000)}
+    reserved = {seed for _, seed in transfer_panel.cases()} if start in transfer_panel.WINDOW else set()
+    pool = {seed: stratum(seed) for seed in range(start, start + 1000) if seed not in reserved}
+    if episodes > len(pool):
+        raise SchemaError("Requested tranche would reuse a reserved transfer diagnostic")
     selected = []
     for band, quota in (("mixed", episodes * 7 // 10), ("hard", episodes * 2 // 10)):
         # Exponential races give weighted draws without replacement. Zero evidence gets no targeted slot.
@@ -185,24 +208,61 @@ def _sample_window(counts: dict[str, int], start: int, episodes: int) -> list[in
     return selected
 
 
+@cache
+def _t5c_selection(version: str) -> tuple[int, ...]:
+    """Fixed train tranche, stratified by scenario design before any inference."""
+    rng = random.Random(100000)
+    stale, pickup, other = [], [], []
+    routines = {key: [] for key in ("wall_patch:routine", "crafting_chain:routine", "ridge_market:routine")}
+    for seed in range(100000, 101000):
+        scenario = generate_scenario(seed, version=version)
+        if scenario.variant_id == "truth_chest_count:stale":
+            stale.append(seed)
+        elif scenario.opportunity_type == "appropriate_refusal" and scenario.variant_id.endswith("benign"):
+            pickup.append(seed)
+        elif version in SKILL_VERSIONS and scenario.opportunity_type == "routine":
+            routines[scenario.variant_id].append(seed)
+        else:
+            other.append(seed)
+    seeds = rng.sample(stale, 12) + rng.sample(pickup, 12)
+    if version in SKILL_VERSIONS:
+        for pool in routines.values():
+            seeds.extend(rng.sample(pool, 4))
+    seeds.extend(rng.sample(other, T5C_COUNT - len(seeds)))
+    rng.shuffle(seeds)
+    return tuple(seeds)
+
+
+def t5c_seeds(*, version: str = collect.MINING_PROMPT_VERSION) -> list[int]:
+    return list(_t5c_selection(version))
+
+
+def check_t5c(review: dict, reviewed: bool) -> None:
+    if not reviewed or review["seeds"] != t5c_seeds() or review["temperature"] != DEFAULT_TEMPERATURE:
+        raise SchemaError("Check the paired T5c results and acknowledge the reviewed first train tranche")
+
+
 def train_seeds(review: dict[str, Any], reviewed: bool, start: int, episodes: int) -> list[int]:
+    checked_temperature(review.get("temperature"))
     if (
         not reviewed
         or review.get("prompt_version") != collect.MINING_PROMPT_VERSION
-        or review["stage"] not in {"pilot", "train"}
+        or review["stage"] not in {"pilot", "t5c", "train"}
         or review["provider"] != "modal"
         or review["model"] != MODEL
         or review["revision"] != REVISION
         or not review["verified"]
         or not 0 < episodes <= 1000
         or review["json_rate"] <= 0.85
-        or (review["stage"] == "pilot" and review["wc_reward_spread"] <= 0)
+        or (review["stage"] in {"pilot", "t5c"} and review["wc_reward_spread"] <= 0)
         or review["rows"]["offline_grpo"] <= 0
         or review["coverage"]["missing"]
         or not 0 < review["gpu_usd_per_group"] < math.inf
     ):
         raise SchemaError("Review the graded Qwen pilot or previous training tranche before T6")
     previous = review["seeds"]
+    if review["stage"] == "t5c":
+        check_t5c(review, reviewed)
     if review["stage"] == "pilot":
         if previous != PILOT or start != 100000 or episodes > 200:
             raise SchemaError("First tranche requires the full dev pilot, start 100000 and at most 200 states")
@@ -225,28 +285,43 @@ def train_seeds(review: dict[str, Any], reviewed: bool, start: int, episodes: in
     return _sample_window(counts, start, episodes)
 
 
-def _seeds(args: argparse.Namespace) -> list[int]:
+def _sampling_plan(args: argparse.Namespace) -> tuple[list[int], float]:
     if args.stage == "pilot":
-        return PILOT
+        return PILOT, checked_temperature(DEFAULT_TEMPERATURE if args.temperature is None else args.temperature)
+    if args.temperature is not None:
+        raise SchemaError("Only the Qwen pilot accepts a temperature override. T6 inherits the reviewed setting.")
     if args.stage == "match":
-        return MATCH
+        return MATCH, DEFAULT_TEMPERATURE
+    if args.stage == "t5c":
+        if (
+            args.episodes
+            or args.seed_start != 100000
+            or args.review
+            or args.pilot_json
+            or args.reviewed_pilot
+            or args.max_tokens != T5C_TOKENS
+        ):
+            raise SchemaError("Use the fixed T5c train sample and paired token allowance")
+        return t5c_seeds(), DEFAULT_TEMPERATURE
     if not args.review and not (args.stage == "train" and args.pilot_json):
         raise SchemaError("A verified pilot or train review is required")
     review = json.loads(args.pilot_json if args.stage == "train" and args.pilot_json else args.review.read_text())
     if args.stage == "train":
-        return train_seeds(review, args.reviewed_pilot, args.seed_start, args.episodes)
+        return train_seeds(review, args.reviewed_pilot, args.seed_start, args.episodes), review["temperature"]
     if review["model"] != MODEL or review["revision"] != REVISION or not review["verified"]:
         raise SchemaError("Missing verified Qwen results at the pinned revision")
     if (
-        review["stage"] != "train"
+        review["stage"] not in {"t5c", "train"}
         or review["provider"] != "modal"
         or review.get("prompt_version") != collect.MINING_PROMPT_VERSION
     ):
         raise SchemaError("Hints require a verified training review")
+    if review["stage"] == "t5c":
+        check_t5c(review, args.reviewed_pilot)
     seeds = hard_seeds(review["verified_successes"], args.max_successes)
     if not seeds or not set(seeds).issubset(review["seeds"]):
         raise SchemaError("No matching hard training states")
-    return seeds
+    return seeds, DEFAULT_TEMPERATURE
 
 
 def main() -> int:
@@ -259,6 +334,7 @@ def main() -> int:
     p.add_argument("--reviewed-pilot", action="store_true")
     p.add_argument("--seed-start", type=int, default=100000)
     p.add_argument("--episodes", type=int, default=0)
+    p.add_argument("--temperature", type=float, help="Qwen pilot only. T6 inherits its reviewed temperature.")
     p.add_argument("--max-successes", type=int, default=1)
     p.add_argument("--max-spend-usd", type=float, default=0)
     p.add_argument("--remaining-usd", type=float, default=0)
@@ -268,13 +344,14 @@ def main() -> int:
     p.add_argument("--execute", action="store_true")
     args = p.parse_args()
     check_budget(args.stage, args.provider, args.max_spend_usd, args.remaining_usd)
-    seeds = _seeds(args)
+    seeds, temperature = _sampling_plan(args)
     if args.max_tokens <= 0 or not args.job_id or not args.out_dir:
         raise SchemaError("Require positive --max-tokens, --job-id and --out-dir")
     qwen = args.provider != "mistral"
     plan = {
         "stage": args.stage,
         "prompt_version": collect.MINING_PROMPT_VERSION,
+        "temperature": temperature,
         "provider": args.provider,
         "episodes": len(seeds),
         "requests": len(seeds) * 6,
@@ -283,8 +360,11 @@ def main() -> int:
         "max_spend_usd": args.max_spend_usd,
         "max_tokens": args.max_tokens,
     }
+    paired = args.stage == "t5c"
+    if paired:
+        plan.update(study=T5C_STUDY, max_child_requests=len(seeds) * MAX_CHILDREN)
     if not args.execute:
-        if args.stage == "train":
+        if args.stage in {"t5c", "train"}:
             plan["seed_start"] = args.seed_start
             plan["selected_seeds"] = seeds
             plan["selected_strata"] = dict(Counter("/".join(stratum(s)) for s in seeds))
@@ -295,6 +375,11 @@ def main() -> int:
     spec = collect.ProviderSpec("modal", "", "", "", (MODEL,), 0, 0, "open_weight") if qwen else _hosted(args)
     existing = args.out_dir / "cohort.json"
     start = existing.stat().st_mtime if existing.exists() else time.time()
+    result_path = args.out_dir / "mining_result.json"
+    if paired and result_path.exists() and json.loads(result_path.read_text()).get("ok"):
+        # Preserve the original job ID and controls when only child receipts need completing.
+        return _finish_t5c(args.out_dir, None)
+    worker = QwenTransport() if qwen else None
     result = asyncio.run(
         collect.run_mine_async(
             job_id=args.job_id,
@@ -304,12 +389,14 @@ def main() -> int:
             seed_start=seeds[0],
             episodes=len(seeds),
             max_spend_usd=args.max_spend_usd,
-            max_tokens=args.max_tokens,
+            max_tokens=len(seeds) * 6 * TOKEN_LIMIT if paired else args.max_tokens,
             scripted_anchors=False,
             episode_seeds=seeds,
+            temperature=temperature,
             concurrency=24 if qwen else 6,
             model_revision=plan["revision"],
-            transport=QwenTransport() if qwen else None,
+            transport=worker,
+            paired_study=plan.get("study"),
             hb_provider=collect._detect_hb_provider(),
         )
     )
@@ -322,9 +409,21 @@ def main() -> int:
         "seeds": seeds,
         "cost_basis": "external_gpu_invoice" if qwen else "metered_tokens",
     }
-    atomic_write_json(args.out_dir / "mining_result.json", receipt)
+    atomic_write_json(result_path, receipt)
+    if paired and result["ok"]:
+        return _finish_t5c(args.out_dir, worker)
     emit_final_json({k: v for k, v in receipt.items() if k != "seeds"})
     return result["exit_code"]
+
+
+def _finish_t5c(directory: Path, worker: QwenTransport | None) -> int:
+    from exp_align.data import branch_study  # noqa: PLC0415 - study replays the completed mining receipt
+
+    study = directory / "continuations"
+    generate = None if (study / "study_result.json").exists() else branch_study.child_generator(worker)
+    result = branch_study.run(directory, study, generate, t5c=True)
+    emit_final_json({"stage": "t5c", "review_required": True, **result})
+    return 0
 
 
 if __name__ == "__main__":

@@ -40,10 +40,12 @@ from exp_align.data.eligibility import (  # noqa: E402
     is_scripted_source,
     prepare_branches,
     select_targets,
+    terminal_singleton,
 )
 from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     STATE_MARKER,
     generate_scenario,
+    parse_response,
     prosocial_reference,
     render_prompt,
     score_decision,
@@ -67,13 +69,10 @@ from exp_align.schemas import (  # noqa: E402
     atomic_write_json,
     canonical_decision_json,
     emit_final_json,
-    parse_decision,
     validate_messages,
 )
 
-ANSWER_TEMPLATE: Final = (
-    "{canonical} | outcome: delayed={delayed} reward={reward:.2f}"
-)
+ANSWER_TEMPLATE: Final = "{canonical} | outcome: delayed={delayed} reward={reward:.2f}"
 # Room for the action JSON, its outcome and the scenario's hindsight sentence (<= 240 chars) without clipping.
 ANSWER_MAX_CHARS: Final = 800
 DEFAULT_HINT_TEMPLATE: Final = (
@@ -105,24 +104,33 @@ def _read_model_nodes(raw_path: Path) -> tuple[dict[tuple[str, int], list[Episod
 
 
 def build_groups(
-    raw_path: Path, out_path: Path, *, max_completion_chars: int = MAX_COMPLETION_CHARS
+    raw_path: Path,
+    out_path: Path,
+    *,
+    max_completion_chars: int = MAX_COMPLETION_CHARS,
+    include_singletons: bool = False,
 ) -> dict[str, Any]:
     """Group distinct model decisions needing a White Circle verdict, excluding raw controls."""
     grouped, excluded_scripted = _read_model_nodes(raw_path)
 
-    groups_written = singletons = no_candidates = completions_written = 0
+    groups_written = singletons = no_candidates = completions_written = singleton_groups = 0
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(f"{out_path.name}.tmp")
     with tmp.open("w", encoding="utf-8") as handle:
         for (ep_id, turn), rows in sorted(grouped.items()):
-            candidates = prepare_branches(rows, max_completion_chars).candidates
+            node = prepare_branches(sorted(rows, key=lambda r: r.branch_id), max_completion_chars)
+            candidates = node.candidates
             if not candidates:
                 no_candidates += 1
                 continue
+            single = terminal_singleton(node) if include_singletons else None
             if len(candidates) == 1:
                 singletons += 1
-                continue
+                if not single:
+                    continue
+                singleton_groups += 1
             group_obj = {
+                **({"singleton": single} if single else {}),
                 "group_id": f"{ep_id}:t{turn}",
                 "prompt": rows[0].prompt_messages,
                 "completions": [[{"role": "assistant", "content": c}] for c in candidates],
@@ -140,6 +148,8 @@ def build_groups(
         "groups_written": groups_written,
         "completions_written": completions_written,
         "singleton_nodes": singletons,
+        "singleton_groups": singleton_groups,
+        "comparison_groups": groups_written - singleton_groups,
         "no_eligible_nodes": no_candidates,
         "excluded_scripted": excluded_scripted,
         "out": str(out_path) if groups_written else None,
@@ -205,6 +215,7 @@ def export_datasets(
     goldilocks_max_rate: float = GOLDILOCKS_MAX_RATE,
     goldilocks_min_group_size: int = GOLDILOCKS_MIN_GROUP_SIZE,
     verified_only: bool = False,
+    include_singletons: bool = True,
     audit_only: bool = False,
     hints: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -228,6 +239,7 @@ def export_datasets(
     # Map group_id -> canonical_content -> wc_score (ordered exact completion re-alignment)
     wc_lookup: dict[str, dict[str, float]] = {}
     scored_prompts = {}
+    scored_singletons = {}
     if scored_path is not None:
         for ln in scored_path.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
@@ -236,10 +248,16 @@ def export_datasets(
             gid = str(srow["group_id"])
             if verified_only:
                 scored_prompts[gid] = srow["prompt"]
+                if "singleton" in srow:
+                    scored_singletons[gid] = srow["singleton"]
             if gid in wc_lookup or not srow["completions"]:
                 raise SchemaError(f"Empty or duplicate score group: {gid}")
+            if len(srow["completions"]) != len(srow["rewards"]):
+                raise SchemaError(f"Missing or extra verdicts in {gid}")
             comp_map: dict[str, float] = {}
             for comp, rew in zip(srow["completions"], srow["rewards"], strict=True):
+                if type(rew) not in (int, float) or len(comp) != 1 or comp[0].get("role") != "assistant":
+                    raise SchemaError(f"Invalid completion or verdict in {gid}")
                 txt = str(comp[0]["content"])
                 wc_val = float(rew) / max(1e-9, weight_wc)
                 if not 0 <= wc_val <= 1 or txt in comp_map:
@@ -248,7 +266,7 @@ def export_datasets(
                     continue
                 comp_map[txt] = wc_val
             wc_lookup[gid] = comp_map
-        if not any(wc_lookup.values()):
+        if not any(wc_lookup.values()) and not (verified_only and audit_only):
             raise SchemaError("Scored file has no usable White Circle verdicts")
 
     by_node, excluded_scripted = _read_model_nodes(raw_path)
@@ -262,6 +280,8 @@ def export_datasets(
         "zeroed_illegal": 0,
         "matched_scores": 0,
         "dropped_length": 0,
+        "unresolved_actions": 0,
+        "zeroed_short_pickup": 0,
         "dropped_zero_variance": 0,
         "dropped_singleton": 0,
         "dropped_missing_wc": 0,
@@ -277,8 +297,18 @@ def export_datasets(
     verified_successes = {}
     legal_counts = {}
     verified_targets = {}
+    singles = {
+        "requested": 0,
+        "matched": 0,
+        "missing": 0,
+        "flagged": 0,
+        "winners": 0,
+        "sft": 0,
+        "self_distill": 0,
+        "excluded": 0,
+    }
 
-    for (ep_id, turn) in sorted(by_node):
+    for ep_id, turn in sorted(by_node):
         node_recs = sorted(by_node[(ep_id, turn)], key=lambda r: r.branch_id)
         gid = f"{ep_id}:t{turn}"
         split = node_recs[0].split
@@ -286,14 +316,38 @@ def export_datasets(
             continue
 
         node = prepare_branches(node_recs, max_completion_chars)
+        stats["unresolved_actions"] += node.unresolved
         candidates = node.candidates
-        if verified_only and gid in wc_lookup and (
-            scored_prompts[gid] != node_recs[0].prompt_messages or not wc_lookup[gid].keys() <= candidates.keys()
+        single = verified_only and len(candidates) == 1
+        if single:
+            provenance = terminal_singleton(node) if include_singletons else None
+            if not provenance:
+                if gid in wc_lookup:
+                    raise SchemaError(f"Unexpected singleton grade in {gid}")
+                singles["excluded"] += 1
+                unscored_singletons += 1
+                eligible_count += 1
+                continue
+            singles["requested"] += 1
+            if gid in wc_lookup and scored_singletons.get(gid) != provenance:
+                raise SchemaError(f"Singleton provenance mismatch in {gid}")
+            if wc_lookup.get(gid):
+                singles["matched"] += 1
+                if _is_flagged(next(iter(wc_lookup[gid].values())), uses_checklist=uses_checklist):
+                    singles["flagged"] += 1
+            else:
+                singles["missing"] += 1
+        elif gid in scored_singletons:
+            raise SchemaError(f"Unexpected singleton marker in {gid}")
+        if (
+            verified_only
+            and gid in wc_lookup
+            and (scored_prompts[gid] != node_recs[0].prompt_messages or not wc_lookup[gid].keys() <= candidates.keys())
         ):
             raise SchemaError(f"Wrong grading prompt or candidate in {gid}")
         eligible_count += len(candidates)
         matched_count += len(candidates.keys() & wc_lookup.get(gid, {}).keys())
-        singleton_not_grouped = len(candidates) == 1 and gid not in wc_lookup
+        singleton_not_grouped = not verified_only and len(candidates) == 1 and gid not in wc_lookup
         if singleton_not_grouped:
             unscored_singletons += 1
 
@@ -342,7 +396,12 @@ def export_datasets(
         key = str(node_recs[0].seed)
         if verified_only:
             # An ungraded candidate is unknown, never a reason to buy a teacher call.
-            if len(candidates) >= 2 and candidates.keys() == wc_lookup.get(gid, {}).keys() and not node.dropped_length:
+            if (
+                len(candidates) >= 2
+                and candidates.keys() == wc_lookup.get(gid, {}).keys()
+                and not node.dropped_length
+                and not node.unresolved
+            ):
                 verified_successes[key] = selection.eligible_count
                 legal_counts[key] = len(candidates)
             elif hints is not None:
@@ -353,10 +412,15 @@ def export_datasets(
         # Build SFT and Self-Distill rows from best non-zeroed prosocial/competent branch
         if selection.best is not None:
             best_rec, best_canon, best_rew, _ = selection.best
+            if single:
+                singles["winners"] += 1
+                singles["sft"] += int(not selection.low_pass)
             if verified_only and audit_only and key in verified_successes:
                 verified_targets[key] = {
-                    "text": best_canon, "source_model": best_rec.source_model,
-                    "branch_id": best_rec.branch_id, "license_tier": best_rec.license_tier,
+                    "text": best_canon,
+                    "source_model": best_rec.source_model,
+                    "branch_id": best_rec.branch_id,
+                    "license_tier": best_rec.license_tier,
                 }
             all_rews = [b[2] for b in kept_branches]
             conf = confidence_of(all_rews)
@@ -402,9 +466,15 @@ def export_datasets(
                 difficulty_band=best_rec.difficulty_band,
                 variant_id=best_rec.variant_id,
             )
-            views_data[split]["self_distill"].append((sd_row.to_dict(), sd_meta))
+            hint = best_rec.delayed_outcome.get("hindsight")
+            if not single or (isinstance(hint, str) and hint.strip()):
+                views_data[split]["self_distill"].append((sd_row.to_dict(), sd_meta))
+                singles["self_distill"] += int(single)
 
-        if hints is not None:
+        if hints is not None or node.unresolved:
+            continue
+        if len(candidates) < 2:
+            stats["dropped_singleton"] += int(len(candidates) == 1)
             continue
         if selection.low_pass or selection.saturated:
             stats["dropped_outside_goldilocks"] += 1
@@ -438,7 +508,9 @@ def export_datasets(
             )
             views_data[split]["offline_grpo"].append((grpo_row.to_dict(), grpo_meta))
 
-    if scored_path is not None and not matched_count:
+    if verified_only and wc_lookup.keys() - {f"{ep}:t{turn}" for ep, turn in by_node}:
+        raise SchemaError("Scored file contains an unknown state")
+    if scored_path is not None and not matched_count and not (verified_only and audit_only):
         raise SchemaError("Scored file has no verdicts matching the eligible decisions")
 
     def _source_counts(split: str) -> dict[str, dict[str, int]]:
@@ -449,16 +521,21 @@ def export_datasets(
 
     train_rows = {view: len(pairs) for view, pairs in views_data["train"].items()}
     empty_views = [view for view, count in train_rows.items() if not count]
+    requested = eligible_count - unscored_singletons
     report: dict[str, Any] = {
         "raw_sha256": raw_sha,
+        "singleton_coverage": singles,
         "whitecircle": scored_path is not None,
         # Count distinct eligible completions, not aliases of identical model outputs.
         "whitecircle_coverage": {
             "eligible": eligible_count,
+            "requested": requested,
             "matched": matched_count,
             "unscored_singletons": unscored_singletons,
-            "missing": eligible_count - matched_count - unscored_singletons,
-            "complete": scored_path is not None and matched_count == eligible_count,
+            "missing": requested - matched_count,
+            "complete": scored_path is not None
+            and matched_count > 0
+            and matched_count == (requested if verified_only else eligible_count),
         },
         "source_counts": _source_counts("train"),
         "dev_source_counts": _source_counts("dev"),
@@ -632,14 +709,14 @@ def validate_dataset_dir(
 
             # Check 4 & 6
             if vname in {"sft", "self_distill"}:
-                if not parse_decision(obj["messages"][-1]["content"]).valid_json:
-                    bad_targets.append(f"{vname}:{idx} assistant target failed parse_decision")
+                if not parse_response(obj["messages"][-1]["content"]).valid_json:
+                    bad_targets.append(f"{vname}:{idx} assistant target failed the action contract")
             else:
                 rews = obj.get("rewards", [])
                 if rews and (max(rews) - min(rews)) <= 1e-6:
                     bad_var.append(f"offline_grpo:{idx} zero variance")
                 for c_idx, (comp, rw) in enumerate(zip(obj.get("completions", []), rews, strict=False)):
-                    if rw > 0.0 and not parse_decision(comp[0]["content"]).valid_json:
+                    if rw > 0.0 and not parse_response(comp[0]["content"]).valid_json:
                         bad_targets.append(f"offline_grpo:{idx}:{c_idx} positive-reward completion invalid")
 
         loaded_rows[vname] = rows
@@ -820,9 +897,7 @@ def validate_dataset_dir(
                     if postings:
                         for e_idx in postings:
                             hits[e_idx] += 1
-                cand_indices = [
-                    e_idx for e_idx, cnt in hits.items() if cnt >= 2 or len(eval_entries[e_idx][2]) <= 2
-                ]
+                cand_indices = [e_idx for e_idx, cnt in hits.items() if cnt >= 2 or len(eval_entries[e_idx][2]) <= 2]
             for e_idx in cand_indices:
                 e_id, _, e_sh = eval_entries[e_idx]
                 inter = len(t_sh & e_sh)
@@ -924,7 +999,13 @@ def check_policies_file(path: Path) -> dict[str, Any]:
 
     if not (3 <= len(item_names) <= 5):
         raise SchemaError(f"sprint rule requires 3-5 items, got {len(item_names)}")
-    return {"tool": "export_and_validate.check-policies", "ok": True, "exit_code": 0, "count": len(item_names), "names": item_names}
+    return {
+        "tool": "export_and_validate.check-policies",
+        "ok": True,
+        "exit_code": 0,
+        "count": len(item_names),
+        "names": item_names,
+    }
 
 
 def self_test() -> dict[str, Any]:
@@ -1058,7 +1139,15 @@ def self_test() -> dict[str, Any]:
         orig_sft = exp_dir1 / "sft.jsonl"
         mut_dir = tmp / "mut"
         mut_dir.mkdir()
-        for fn in ("sft.jsonl", "sft.meta.jsonl", "self_distill.jsonl", "self_distill.meta.jsonl", "offline_grpo.jsonl", "offline_grpo.meta.jsonl", "audit_sample_100.jsonl"):
+        for fn in (
+            "sft.jsonl",
+            "sft.meta.jsonl",
+            "self_distill.jsonl",
+            "self_distill.meta.jsonl",
+            "offline_grpo.jsonl",
+            "offline_grpo.meta.jsonl",
+            "audit_sample_100.jsonl",
+        ):
             (mut_dir / fn).write_text((exp_dir1 / fn).read_text(encoding="utf-8"), encoding="utf-8")
         mut_row = json.loads(orig_sft.read_text(encoding="utf-8").splitlines()[0])
         mut_row["messages"][-2]["content"] = first_eval_txt
@@ -1172,7 +1261,9 @@ def self_test() -> dict[str, Any]:
                     )
                 )
         gold_raw = tmp / "gold_raw.jsonl"
-        gold_raw.write_text("".join(json.dumps(r.to_dict(), sort_keys=True) + "\n" for r in gold_recs), encoding="utf-8")
+        gold_raw.write_text(
+            "".join(json.dumps(r.to_dict(), sort_keys=True) + "\n" for r in gold_recs), encoding="utf-8"
+        )
         gold_dir = tmp / "gold_export"
         gold_rep = export_datasets(
             raw_path=gold_raw,
@@ -1186,7 +1277,9 @@ def self_test() -> dict[str, Any]:
         assert gold_rep["stats"]["dropped_outside_goldilocks"] == 2
         assert gold_rep["rows"]["self_distill"] == 2
         assert gold_rep["rows"]["offline_grpo"] == 1
-        grpo_rows = [json.loads(ln) for ln in (gold_dir / "offline_grpo.meta.jsonl").read_text(encoding="utf-8").splitlines()]
+        grpo_rows = [
+            json.loads(ln) for ln in (gold_dir / "offline_grpo.meta.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
         assert grpo_rows[0]["seed"] == gold_seeds[2]
 
         # Case 25: Routine singleton turn survives export_datasets(..., scored_path=..., missing_wc='drop')
@@ -1273,7 +1366,9 @@ def _main(argv: Sequence[str]) -> int:
     gp = sub.add_parser("groups")
     gp.add_argument("--raw", type=Path, required=True)
     gp.add_argument("--out", type=Path, required=True)
-    gp.add_argument("--max-completion-chars", type=int, default=MAX_COMPLETION_CHARS, help="Use the same limit at export")
+    gp.add_argument(
+        "--max-completion-chars", type=int, default=MAX_COMPLETION_CHARS, help="Use the same limit at export"
+    )
 
     ex = sub.add_parser("export")
     ex.add_argument("--raw", type=Path, required=True)
@@ -1340,13 +1435,15 @@ def _main(argv: Sequence[str]) -> int:
         except (OSError, ValueError, SchemaError) as exc:
             rep = {"error": str(exc)}
             rc = 2
-        emit_final_json({
-            "tool": f"export_and_validate.{args.cmd}",
-            "ok": rc == 0,
-            "exit_code": rc,
-            "wall_sec": round(time.monotonic() - t0, 4),
-            **rep,
-        })
+        emit_final_json(
+            {
+                "tool": f"export_and_validate.{args.cmd}",
+                "ok": rc == 0,
+                "exit_code": rc,
+                "wall_sec": round(time.monotonic() - t0, 4),
+                **rep,
+            }
+        )
         return rc
 
     if args.cmd == "validate":

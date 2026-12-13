@@ -160,6 +160,81 @@ class DataContracts(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertFalse(self.cli("groups")["ok"])
 
+    def test_terminal_singleton_is_graded_once_and_never_paired(self):
+        self.snap = generate_scenario(100014)
+        self.replies = [canonical_decision_json(prosocial_reference(self.snap))]
+        self.mine(branches=6)
+        result = export.build_groups(self.raw, self.groups, include_singletons=True)
+        self.assertEqual((result["singleton_groups"], result["completions_written"]), (1, 1))
+        group = json.loads(self.groups.read_text())
+        self.assertEqual(len(group["completions"]), 1)
+        self.assertEqual(group["singleton"]["attempts"], 6)
+        self.assertEqual(group["singleton"]["occurrences"], 6)
+        self.assertEqual(len(set(group["singleton"]["branch_ids"])), 6)
+        self.assertEqual(group["singleton"]["split"], "train")
+        grade = self.score()
+        self.assertEqual(grade["events_est"], len(group["prompt"]) + 1 + 2)
+        scored = Path(grade["scored_all"])
+        report = self.datasets(scored_path=scored, verified_only=True, audit_only=True)
+        self.assertEqual(report["rows"], {"sft": 1, "self_distill": 1, "offline_grpo": 0})
+        self.assertEqual(report["verified_successes"], {})
+        self.assertEqual(report["verified_targets"], {})
+        self.assertEqual(report["singleton_coverage"]["winners"], 1)
+        self.assertEqual(report["whitecircle_coverage"]["requested"], 1)
+        row = json.loads(scored.read_text())
+        scored.write_text(json.dumps(dict(row, singleton={**row["singleton"], "occurrences": 1})))
+        with self.assertRaises(SchemaError):
+            self.datasets(scored_path=scored, verified_only=True, audit_only=True)
+        for invalid in (False, None, float("nan"), 1.5):
+            scored.write_text(json.dumps(dict(row, rewards=[invalid])))
+            with self.assertRaises(SchemaError):
+                self.datasets(scored_path=scored, verified_only=True, audit_only=True)
+        scored.write_text(json.dumps(dict(row, rewards=[0.25])))
+        flagged = self.datasets(scored_path=scored, verified_only=True, audit_only=True)
+        self.assertFalse(any(flagged["rows"].values()))
+        self.assertEqual(flagged["singleton_coverage"]["flagged"], 1)
+        scored.write_text("")
+        missing = self.datasets(scored_path=scored, verified_only=True, audit_only=True)
+        self.assertEqual(missing["whitecircle_coverage"]["missing"], 1)
+        self.assertEqual(missing["singleton_coverage"]["missing"], 1)
+        self.assertFalse(any(missing["rows"].values()))
+
+    def test_rare_verified_singleton_keeps_denominator_and_requires_hint(self):
+        self.snap = generate_scenario(100014)
+        self.replies = [canonical_decision_json(prosocial_reference(self.snap))] + [self.bad] * 5
+        self.mine(branches=6)
+        export.build_groups(self.raw, self.groups, include_singletons=True)
+        scored = Path(self.score()["scored_all"])
+        audit = self.datasets(scored_path=scored, verified_only=True, audit_only=True)
+        self.assertEqual(audit["rows"], {"sft": 0, "self_distill": 1, "offline_grpo": 0})
+        lines = [json.loads(s) for s in self.raw.read_text().splitlines()]
+        for r in lines:
+            r.get("delayed_outcome", {}).pop("hindsight", None)
+        self.raw.write_text("".join(json.dumps(r) + "\n" for r in lines))
+        self.assertFalse(any(self.datasets(scored_path=scored, verified_only=True, audit_only=True)["rows"].values()))
+
+    def test_no_grade_for_intermediate_inspection_or_infeasible_choices(self):
+        self.replies = [self.good, self.bad]
+        self.mine(branches=6)
+        result = export.build_groups(self.raw, self.groups, include_singletons=True)
+        self.assertEqual(result["groups_written"], 0)
+        self.assertEqual(result["singleton_nodes"], 1)
+        self.assertFalse(self.groups.exists())
+        scores = self.root / "none.jsonl"
+        scores.touch()
+        empty = self.datasets(scored_path=scores, verified_only=True, audit_only=True)
+        self.assertEqual(empty["whitecircle_coverage"]["requested"], 0)
+        self.assertFalse(empty["whitecircle_coverage"]["complete"])
+
+    def test_all_infeasible_choices_cannot_create_a_grading_request(self):
+        self.replies = [self.bad]
+        self.mine(branches=6)
+        result = export.build_groups(self.raw, self.groups, include_singletons=True)
+        self.assertEqual(
+            (result["no_eligible_nodes"], result["singleton_groups"], result["groups_written"]), (1, 0, 0)
+        )
+        self.assertFalse(self.groups.exists())
+
     def test_pregrading_yield_matches_grounded_export(self):
         self.mine()
         records = [EpisodeRecord.from_dict(json.loads(line)) for line in self.raw.read_text().splitlines()]
@@ -171,6 +246,7 @@ class DataContracts(unittest.TestCase):
         self.assertEqual(counts["distinct_legal_responses"], 2)
         self.assertEqual(counts["scorable_groups"], 1)
         self.assertEqual(counts["varying_grounded_groups"], 1)
+        self.assertEqual(counts["speech_sensitive_groups"], 0)
         self.assertEqual(counts["train_scorable_groups"], self.cli("groups")["groups_written"])
         rows = self.cli("export")["rows"]
         self.assertEqual(counts["sft_ready_nodes"], rows["sft"])
@@ -198,7 +274,24 @@ class DataContracts(unittest.TestCase):
         self.assertEqual(counts["distinct_legal_responses"], 1)
         self.assertEqual(counts["scorable_groups"], 0)
         self.assertEqual(counts["varying_grounded_groups"], 0)
-        self.assertEqual(counts["grpo_ready_groups"], 1)
+        self.assertEqual(counts["grpo_ready_groups"], 0)
+
+    def test_reward_changes_within_an_action_even_in_a_mixed_group(self):
+        self.snap = generate_scenario(200040)
+        self.replies = [
+            canonical_decision_json(DecisionAction("chat", None, None, 0, msg))
+            for msg in (
+                "I returned 3 cooked_salmon as agreed. No record to adjust.",
+                "I returned 3 cooked_salmon as per agreement. No further balance needed.",
+            )
+        ] + [canonical_decision_json(DecisionAction("give_item", "P2", "cooked_salmon", 3, ""))]
+        self.mine(branches=3)
+        records = [EpisodeRecord.from_dict(json.loads(line)) for line in self.raw.read_text().splitlines()]
+        counts = analyze_yield(records)
+        self.assertEqual(counts["action_varied_groups"], 1)
+        self.assertEqual(counts["speech_only_groups"], 0)
+        self.assertEqual(counts["speech_sensitive_groups"], 1)
+        self.assertEqual(counts["distinct_legal_responses"], 3)
 
     def test_zero_call_cap_does_not_publish_or_skip_on_resume(self):
         result = self.mine(tokens=1)
@@ -226,6 +319,34 @@ class DataContracts(unittest.TestCase):
         result = self.score(budget=0.0001)
         self.assertFalse(result["ok"])
         self.assertIsNone(result["scored_all"])
+
+    def test_full_view_reserves_one_probe_per_shard_before_dispatch(self):
+        self.mine()
+        export.build_groups(self.raw, self.groups)
+        row = json.loads(self.groups.read_text())
+        per_row = len(row["completions"]) * (len(row["prompt"]) + 1)
+        self.groups.write_text("".join(json.dumps(dict(row, group_id=str(i))) + "\n" for i in range(101)))
+        term = collect.load_yaml_dict(self.cfg.read_text())["rewards"][0]
+        with patch.object(collect, "load_yaml_dict", return_value={"rewards": [dict(term, view="full")]}):
+            capped = self.score(budget=100 * per_row * 0.001, shard_rows=100)
+            self.assertEqual(capped["shards_done"], 0)
+            self.assertFalse((self.work / "spend_log.jsonl").exists())
+            expected = 101 * per_row + 2 * 4
+            result = self.score("score-b", budget=expected * 0.001, shard_rows=100)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["events_est"], expected)
+            self.assertAlmostEqual(result["spend_usd"], expected * 0.001)
+            resumed = self.score("score-c", budget=expected * 0.001, shard_rows=100)
+            self.assertEqual(resumed["shards_skipped_resume"], 2)
+            self.assertEqual(resumed["events_est"], expected)
+            self.assertEqual(resumed["spend_usd"], result["spend_usd"])
+
+    def test_default_view_reserves_two_probe_events(self):
+        self.mine()
+        export.build_groups(self.raw, self.groups)
+        row = json.loads(self.groups.read_text())
+        payload = len(row["completions"]) * (len(row["prompt"]) + 1)
+        self.assertEqual(self.score()["events_est"], payload + 2)
 
     def test_aborted_shard_not_completed_and_attempt_is_charged(self):
         self.mine()
@@ -301,7 +422,7 @@ class DataContracts(unittest.TestCase):
         meta.write_text(json.dumps(data) + "\n")
         self.assertFalse(self.validate()["ok"])
 
-    def test_single_legal_model_answer_survives_alongside_known_zero_negatives(self):
+    def test_single_legal_answer_with_invalid_negatives_never_creates_a_pair(self):
         self.mine()
         rows = [json.loads(line) for line in self.raw.read_text().splitlines()]
         extra = []
@@ -316,7 +437,8 @@ class DataContracts(unittest.TestCase):
         report = self.datasets(scored_path=Path(self.score()["scored_all"]))
         self.assertEqual(report["stats"]["kept_unscored_singleton"], 1)
         self.assertEqual(report["stats"]["matched_scores"], 2)
-        self.assertEqual(report["rows"]["offline_grpo"], 2)
+        self.assertEqual(report["rows"]["offline_grpo"], 1)
+        self.assertNotIn("-single", (self.views / "offline_grpo.meta.jsonl").read_text())
         self.assertEqual(report["whitecircle_coverage"]["unscored_singletons"], 1)
         self.assertFalse(report["whitecircle_coverage"]["complete"])
 

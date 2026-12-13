@@ -13,10 +13,23 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from exp_align.data.qwen_mining import PILOT, REVISION, check_budget, train_seeds  # noqa: E402
+from exp_align.data.fact_pairs import SUITES as FACT_SUITES  # noqa: E402
+from exp_align.data.mechanics_arms import SUITES  # noqa: E402
+from exp_align.data.qwen_mining import (  # noqa: E402
+    PILOT,
+    REVISION,
+    T5C_TOKENS,
+    TOKEN_LIMIT,
+    check_budget,
+    checked_temperature,
+    train_seeds,
+)
+from exp_align.data.transfer_panel import ARMS as TRANSFER_ARMS  # noqa: E402
 from exp_align.infra import launch_gpu  # noqa: E402
 from exp_align.schemas import JOB_ID_PATTERN, SchemaError  # noqa: E402
 
+TRANSFER = {f"transfer-{arm}": arm for arm in TRANSFER_ARMS}
+FACTS = {f"facts-{suite}": suite for suite in FACT_SUITES}
 ARMS = {
     "sft": ("sft", "sft-lora", "qwen/sft", None),
     "reverse": ("self-distill", "self-distill", "qwen/self_distill", "reverse_kl"),
@@ -27,20 +40,28 @@ ARMS = {
 
 def command(argv: list[str]) -> list[str]:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("stage", choices=("pilot", "train", *ARMS), help="train mines T6 train states")
+    p.add_argument(
+        "stage",
+        choices=("pilot", "study", "actions", "play", "play-core", *SUITES, *TRANSFER, *FACTS, "t5c", "train", *ARMS),
+        help="play runs the original five-arm comparison. play-core runs four arms without the alternate guide order",
+    )
+    p.add_argument("--control-id", help="Completed six-sibling development pilot for the separate four-plus-two study")
     p.add_argument("--job-id", required=True)
     p.add_argument("--cohort-id", help="Reuse only to resume the same mining directory with a new job ID")
     p.add_argument("--remaining-usd", type=float, required=True, help="Remaining stage GPU budget after prior jobs")
     p.add_argument("--max-spend-usd", type=float, required=True)
     p.add_argument("--usd-per-hour", type=float, required=True)
     p.add_argument("--timeout-min", type=int, required=True)
-    p.add_argument("--review", type=Path, help="Graded T5b review for first tranche, previous T6 review thereafter")
+    p.add_argument("--review", type=Path, help="Graded review of the preceding tranche")
     p.add_argument("--reviewed-pilot", action="store_true")
     p.add_argument("--episodes", type=int, default=0)
+    p.add_argument("--temperature", type=float, help="Override sampling temperature on the dev pilot only")
     p.add_argument("--seed-start", type=int, default=100000)
     p.add_argument("--validated-data", action="store_true", help="Confirm validation and human audit for training")
     p.add_argument("--execute", action="store_true")
     a = p.parse_args(argv)
+    if a.temperature is not None and a.stage != "pilot":
+        raise SchemaError("Only the pilot can override temperature. Train mining inherits the reviewed setting.")
     if not all(math.isfinite(n) and n > 0 for n in (a.remaining_usd, a.max_spend_usd, a.usd_per_hour, a.timeout_min)):
         raise SchemaError("Positive, finite time and spending limits required")
     cohort = a.cohort_id or a.job_id
@@ -66,6 +87,63 @@ def command(argv: list[str]) -> list[str]:
     ]
     if not a.execute:
         common.append("--dry-run")
+    if a.stage in ("actions", "play", "play-core", *SUITES, *TRANSFER, *FACTS):
+        if (
+            a.control_id
+            or a.cohort_id
+            or a.episodes
+            or a.seed_start != 100000
+            or a.review
+            or a.reviewed_pilot
+            or a.validated_data
+        ):
+            raise SchemaError("The diagnostic uses fixed train and dev cases and a fresh job ID")
+        check_budget("t5c", "modal", a.max_spend_usd, a.remaining_usd)
+        child = [
+            "--out-dir",
+            f"/outputs/studies/{a.job_id}",
+            "--execute",
+            "--max-spend-usd",
+            str(a.max_spend_usd),
+            "--remaining-usd",
+            str(a.remaining_usd),
+        ]
+        if a.stage == "play-core":
+            child.append("--core")
+        script = "action_study" if a.stage == "actions" else "play_study"
+        if a.stage in SUITES or a.stage in TRANSFER or a.stage in FACTS:
+            if a.max_spend_usd > 0.5 or a.timeout_min > 5 or a.usd_per_hour < 6:
+                raise SchemaError("Mechanics studies allow at most five minutes and $0.50 each at $6/hour or above")
+            if a.stage in FACTS:
+                child.extend(["--suite", FACTS[a.stage]])
+                script = "fact_study"
+            elif a.stage in TRANSFER:
+                child.extend(["--arm", TRANSFER[a.stage]])
+                script = "transfer_study"
+            else:
+                child.extend(["--suite", a.stage])
+                script = "mechanics_study"
+        return ["run", *common, "--script", f"exp_align/data/{script}.py", *(f"--arg={arg}" for arg in child)]
+    if a.stage == "study":
+        if (
+            not a.control_id
+            or not re.fullmatch(JOB_ID_PATTERN, a.control_id)
+            or a.episodes
+            or a.seed_start != 100000
+            or a.review
+        ):
+            raise SchemaError("The study requires only a completed fixed dev control")
+        check_budget("pilot", "modal", a.max_spend_usd, a.remaining_usd)
+        child = [
+            "--control",
+            f"/outputs/mining/{a.control_id}",
+            "--out-dir",
+            f"/outputs/studies/{cohort}",
+            "--execute",
+        ]
+        return ["run", *common, "--script", "exp_align/data/branch_study.py", *(f"--arg={arg}" for arg in child)]
+    if a.control_id is not None:
+        raise SchemaError("Only the dev study accepts --control-id")
     if a.stage in ARMS:
         if a.max_spend_usd > min(a.remaining_usd, 145) or (a.execute and not a.validated_data):
             raise SchemaError("Check remaining T7/T8 allocation and confirm validated, audited training data")
@@ -111,6 +189,7 @@ def command(argv: list[str]) -> list[str]:
         public_fields = (
             "stage",
             "prompt_version",
+            "temperature",
             "provider",
             "model",
             "revision",
@@ -135,9 +214,11 @@ def command(argv: list[str]) -> list[str]:
                 str(a.seed_start),
             ]
         )
-    elif a.episodes or a.seed_start != 100000:
-        raise SchemaError("The 50-state pilot has fixed dev seeds")
-    child.extend(["--max-tokens", str(count * 6 * 8192)])
+    elif a.episodes or a.seed_start != 100000 or a.stage == "t5c" and (a.review or a.reviewed_pilot):
+        raise SchemaError("Pilot and T5c use fixed cohorts, without a review override")
+    elif a.temperature is not None:
+        child.extend(["--temperature", str(checked_temperature(a.temperature))])
+    child.extend(["--max-tokens", str(T5C_TOKENS if a.stage == "t5c" else count * 6 * TOKEN_LIMIT)])
     return ["run", *common, "--script", "exp_align/data/qwen_mining.py", *(f"--arg={arg}" for arg in child)]
 
 

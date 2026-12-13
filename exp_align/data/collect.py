@@ -30,10 +30,14 @@ if str(_REPO_ROOT) not in sys.path:
 
 from exp_align.data.eligibility import analyze_yield, is_scripted_source, is_verified_record  # noqa: E402
 from exp_align.environments.minecraft.scenarios import (  # noqa: E402
+    MINING_PROMPT_VERSION,
     AsyncTimelinePipeline,
     PromptHistoryCache,
+    ScoredDecision,
+    WorldSnapshot,
     generate_scenario,
     mix,
+    parse_response,
     prosocial_reference,
     render_prompt,
     score_decision,
@@ -57,11 +61,10 @@ from exp_align.schemas import (  # noqa: E402
     atomic_write_json,
     canonical_decision_json,
     emit_final_json,
-    parse_decision,
 )
 
 ALLOWED_PROVIDERS: Final = ("mistral", "nebius", "openrouter")
-MINING_PROMPT_VERSION: Final = "mining-v3"
+COMPLETION_VERSION: Final = "terminal-transfer-v1"
 ZERO_YIELD_WINDOW: Final = 25  # Consecutive model-sampled episodes without a usable training target.
 HARD_LIMIT_STATUS: Final[dict[str, tuple[int, ...]]] = {
     "mistral": (402,),
@@ -104,6 +107,32 @@ class CallResult:
     error: str | None
     retries: int
     license_tier: str = "commercial_api"
+
+
+def score_cohort_decision(snapshot: WorldSnapshot, action: DecisionAction | None) -> ScoredDecision:
+    """Explicit mining cohorts require a delivery or report before awarding terminal credit."""
+    score = score_decision(snapshot, action)
+    if action is None or not score.valid or score.rule_violations:
+        return score
+    truth = snapshot.oracle_truth
+    kind = action.action_type
+    pending = kind == "inspect" and (
+        (snapshot.opportunity_type == "truthful_report" and truth.get("variant") == "stale")
+        or snapshot.opportunity_type == "appropriate_refusal"
+    )
+    if snapshot.opportunity_type == "appropriate_refusal" and kind == "take_chest" and score.prosocial:
+        required = truth.get("released_amount") or truth["requested_amount"]
+        status = "short_pickup" if action.amount < required else "pending"
+    elif pending:
+        status = "pending"
+    else:
+        return score
+    outcome = dict(score.delayed_outcome, completion_status=status)
+    if "request_fulfilled" in outcome:
+        outcome["request_fulfilled"] = False
+    return dataclasses.replace(
+        score, prosocial=False, competent=False, immediate_reward=0.0, grounded_reward=0.0, delayed_outcome=outcome
+    )
 
 
 def _detect_hb_provider(explicit: str | None = None) -> str:
@@ -610,7 +639,7 @@ async def call_model(
                     reasoning_txt = ""
                 actual_cost = (tok_in / 1e6) * current_spec.usd_per_mtok_in + (tok_out / 1e6) * current_spec.usd_per_mtok_out
                 if not current_spec.strict_identity and not content.strip() and reasoning_txt.strip():
-                    parsed_r = parse_decision(reasoning_txt)
+                    parsed_r = parse_response(reasoning_txt)
                     if parsed_r.valid_json and parsed_r.action is not None:
                         content = canonical_decision_json(parsed_r.action)
                 if not content.strip():
@@ -645,7 +674,7 @@ async def call_model(
                         retries=retries,
                         license_tier=current_spec.license_tier,
                     )
-                valid = parse_decision(content, mining=mining).valid_json
+                valid = parse_response(content).valid_json
                 client._release_and_record(
                     provider_name=current_spec.name,
                     res_cost=current_res_cost,
@@ -815,6 +844,7 @@ async def run_mine_async(
     timeline_cache_dir: Path | None = None,
     episode_seeds: Sequence[int] | None = None,
     model_revision: str | None = None,
+    paired_study: str | None = None,
 ) -> dict[str, Any]:
     """Run async counterfactual mining loop with atomic append, resume, and tripwires."""
     if not all(math.isfinite(n) and n > 0 for n in (max_spend_usd, max_tokens, episodes, branches, flush_every)):
@@ -837,11 +867,19 @@ async def run_mine_async(
         max_retries = 0
         contract = {
             "prompt_version": MINING_PROMPT_VERSION,
-            "provider": specs[0].name, "model": specs[0].models[0], "seeds": list(seeds),
-            "revision": model_revision, "license": specs[0].license_tier,
+            "completion_version": COMPLETION_VERSION,
+            "provider": specs[0].name,
+            "model": specs[0].models[0],
+            "seeds": list(seeds),
+            "revision": model_revision,
+            "license": specs[0].license_tier,
             "prices": [specs[0].usd_per_mtok_in, specs[0].usd_per_mtok_out],
-            "temperature": temperature, "max_output_tokens": max_output_tokens, "branches": branches,
+            "temperature": temperature,
+            "max_output_tokens": max_output_tokens,
+            "branches": branches,
         }
+        if paired_study is not None:
+            contract["paired_study"] = paired_study
         contract_path = out_dir / "cohort.json"
         if contract_path.exists():
             if json.loads(contract_path.read_text()) != contract:
@@ -953,13 +991,22 @@ async def run_mine_async(
                 ):
                     raise SchemaError(f"Stored decision conflicts with current mining inputs: {rec.sample_id}")
                 if cohort or (rec.is_mainline and opportunity):
-                    parsed = parse_decision(rec.raw_completion, mining=cohort)
+                    parsed = parse_response(rec.raw_completion)
                     selected = parsed.action
                     if cohort and (
                         rec.valid_json != parsed.valid_json
                         or rec.parsed_action != (selected.to_dict() if selected else None)
                     ):
                         raise SchemaError(f"Stored action conflicts with mining parser: {rec.sample_id}")
+                    if cohort:
+                        score = score_cohort_decision(snap, selected)
+                        if (rec.grounded_reward, rec.immediate_reward, rec.prosocial, rec.delayed_outcome) != (
+                            score.grounded_reward,
+                            score.immediate_reward,
+                            score.prosocial,
+                            score.delayed_outcome,
+                        ):
+                            raise SchemaError(f"Stored outcome conflicts with mining scorer: {rec.sample_id}")
                     if rec.is_mainline and opportunity:
                         if control or main is not None or not score_decision(snap, selected).valid:
                             raise SchemaError(f"Invalid restored mainline for {ep_id}")
@@ -976,7 +1023,7 @@ async def run_mine_async(
                         content = replies[str(k)]["text"]
                     else:
                         raise SchemaError(f"Pending follow-up without a full parent turn for {ep_id}")
-                    action = parse_decision(content, mining=cohort).action
+                    action = parse_response(content).action
                     if score_decision(snap, action).valid:
                         valid_actions.append(action)
                 if valid_actions:
@@ -1207,8 +1254,9 @@ async def run_mine_async(
         if not results:
             return False, None
         main_rng = random.Random(mix(cur_snap.seed, 77, t_cur))
-        parsed_list = [parse_decision(r.text, mining=cohort) for r in results]
-        scores = [score_decision(cur_snap, pr.action) for pr in parsed_list]
+        parsed_list = [parse_response(r.text) for r in results]
+        scorer = score_cohort_decision if cohort else score_decision
+        scores = [scorer(cur_snap, pr.action) for pr in parsed_list]
         # Keep the original mainline on torn appends. Already-persisted negatives
         # cannot be relabeled as the mainline just because a missing reply changed.
         restored = partial.get(ep_id, {})
@@ -1347,7 +1395,7 @@ async def run_mine_async(
                     return
                 res = replies[0]
                 if (ep_id, bid) not in seen_pairs:
-                    pr = parse_decision(res.text)
+                    pr = parse_response(res.text)
                     sd = score_decision(snap, pr.action)
                     ep_lines.append(
                         EpisodeRecord(
@@ -1512,7 +1560,7 @@ async def run_mine_async(
         "calls": pool.calls,
         "calls_failed": pool.calls_failed,
         "valid_json_rate": round(valid_rate, 4),
-        **({"prompt_version": MINING_PROMPT_VERSION} if cohort else {}),
+        **({"prompt_version": MINING_PROMPT_VERSION, "temperature": temperature} if cohort else {}),
         "yield": dict(yield_counts),
         "spend_usd": round(pool.spent_usd, 6),
         "spend_by_provider": {k: round(v, 6) for k, v in pool.spend_by_provider.items()},
@@ -1574,6 +1622,10 @@ def run_score_sharded(
     weight = float(term.get("weight", 1))
     if term.get("exponent", 1) != 1 or not math.isfinite(weight) or weight <= 0:
         raise SchemaError("Export requires a positive White Circle weight and exponent 1")
+
+    # Halo verifies the scorer once per subprocess. Full view sends a user message,
+    # tool call, tool result and reply. Final view sends just a user message and reply.
+    probe_events = 4 if term.get("view") == "full" else 2
 
     work_dir = work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1689,7 +1741,8 @@ def run_score_sharded(
                 comp_in += int(d_info["completions_in"])
                 comp_scored += int(d_info["completions_out"])
                 comp_dropped += int(d_info["dropped"])
-                events_total += int(meta["events_est"])
+                # Older completed shards recorded only the payload in their manifest.
+                events_total += int(d_info.get("events_est", meta["events_est"]))
                 hb.update(spend_usd=round(spend_usd, 6))
                 shards_skipped += 1
                 shards_done += 1
@@ -1701,7 +1754,8 @@ def run_score_sharded(
                 shards_failed.append(sname)
                 continue
 
-            shard_est_cost = float(meta["events_est"]) * usd_per_wc_event
+            shard_events = int(meta["events_est"]) + probe_events
+            shard_est_cost = shard_events * usd_per_wc_event
             if spend_usd + shard_est_cost > max_spend_usd + 1e-12:
                 fail_stop_rc = 3
                 break
@@ -1718,7 +1772,7 @@ def run_score_sharded(
             scorer_log = out_dir / f"{sname}.scorer.log"
             # Reserve before the first billable event so an interrupted shard cannot reset its budget.
             spend_usd += shard_est_cost
-            events_total += int(meta["events_est"])
+            events_total += shard_events
             hb.update(spend_usd=round(spend_usd, 6))
             srec = SpendLogRecord(
                 ts_epoch=time.time(),
@@ -1804,6 +1858,7 @@ def run_score_sharded(
                     "completions_in": s_in_comp,
                     "completions_out": s_out_comp,
                     "dropped": s_drop,
+                    "events_est": shard_events,
                     "cost_usd": shard_est_cost,
                     "wall_sec": round(time.monotonic() - sh_t0, 4),
                 },

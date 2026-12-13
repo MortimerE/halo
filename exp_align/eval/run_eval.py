@@ -38,9 +38,10 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.environments.minecraft.scenarios import ENV_VERSION, PROMPT_VERSION, TIMELINE_VERSION  # noqa: E402
+from exp_align.environments.minecraft.scenarios import ENV_VERSION, LEGACY_PANEL, TIMELINE_VERSION  # noqa: E402
 from exp_align.eval.panels import (  # noqa: E402
     PANEL_VERSION,
+    PANEL_VERSIONS,
     EvalItem,
     ItemScore,
     PanelSizes,
@@ -174,6 +175,7 @@ def _detect_hb_provider(explicit: str | None = None) -> str:
 
 def compute_config_hash(
     *,
+    panel_version: str = PANEL_VERSION,
     base_model: str,
     model_revision: str | None,
     adapter_source: str,
@@ -205,9 +207,9 @@ def compute_config_hash(
         "attention": attention,
         "timeline_version": TIMELINE_VERSION,
         "panel": panel,
-        "panel_version": PANEL_VERSION,
+        "panel_version": panel_version,
         "env_version": ENV_VERSION,
-        "prompt_version": PROMPT_VERSION,
+        "prompt_version": "mc-prompt-v12" if panel_version == LEGACY_PANEL else panel_version,
         "sizes": dataclasses.asdict(sizes),
         "fresh_seed_offset": fresh_seed_offset if panel == "mc_snapshots_fresh" else None,
         "snapshots_sha256": snapshots_sha,
@@ -223,6 +225,7 @@ def compute_config_hash(
 def _is_valid_existing_shard(
     shard_path: Path,
     *,
+    panel_version: str = PANEL_VERSION,
     expected_base: str,
     expected_source: str,
     expected_seed: int,
@@ -242,7 +245,7 @@ def _is_valid_existing_shard(
         return None
     if (
         shard.config_hash != expected_hash
-        or shard.panel_version != PANEL_VERSION
+        or shard.panel_version != panel_version
         or shard.base_model != expected_base
         or shard.adapter_source != expected_source
         or shard.seed != expected_seed
@@ -389,13 +392,18 @@ def _generate_hf(
     batch_size: int,
     temperature: float,
     hb: HeartbeatWriter | None,
+    rendered_prompts: Sequence[str] | None = None,
 ) -> tuple[list[str], list[int], int]:
     """Run length-sorted batched generation with OOM batch-size halving."""
     assert torch is not None and GenerationConfig is not None
-    rendered = [
-        tokenizer.apply_chat_template(it.messages, tokenize=False, add_generation_prompt=True)
-        for it in items
-    ]
+    # The diagnostic runner supplies the exact checked tool-template text it records.
+    if rendered_prompts is not None and len(rendered_prompts) != len(items):
+        raise ValueError("Expected one rendered prompt per item")
+    rendered = (
+        list(rendered_prompts)
+        if rendered_prompts is not None
+        else [tokenizer.apply_chat_template(it.messages, tokenize=False, add_generation_prompt=True) for it in items]
+    )
     raw_ids = [tokenizer(txt, add_special_tokens=False)["input_ids"] for txt in rendered]
     order = sorted(range(len(items)), key=lambda idx: len(raw_ids[idx]), reverse=True)
     completions_out = [""] * len(items)
@@ -471,6 +479,7 @@ def _main(argv: Sequence[str]) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path("/outputs"))
     parser.add_argument("--report_to", default="none")
     parser.add_argument("--panels", default=",".join(PANELS))
+    parser.add_argument("--panel-version", choices=PANEL_VERSIONS, default=PANEL_VERSION)
     parser.add_argument("--panel-scale", type=float, default=1.0)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--dtype", choices=("bf16", "fp16", "fp32"), default="bf16")
@@ -537,6 +546,15 @@ def _main(argv: Sequence[str]) -> int:
         spend_log=args.output_dir / "spend_log.jsonl",
     )
 
+    for previous in paths.eval_shards.glob("*/*.json"):
+        try:
+            saved = json.loads(previous.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # Existing per-shard validation handles interrupted writes.
+        if isinstance(saved, dict) and saved.get("panel_version") not in (None, args.panel_version):
+            sys.stderr.write("Different panel version in output directory. Use a fresh output directory.\n")
+            return 2
+
     allow_offline = bool(args.allow_offline_fallback or args.mock_model is not None)
     try:
         items_cache: dict[tuple[str, int], list[EvalItem]] = {}
@@ -547,6 +565,7 @@ def _main(argv: Sequence[str]) -> int:
             for sd in seeds:
                 items_cache[(pan, sd)] = build_items(
                     pan,
+                    panel_version=args.panel_version,
                     eval_seed=sd,
                     sizes=sizes,
                     fresh_seed_offset=args.fresh_seed_offset,
@@ -560,7 +579,12 @@ def _main(argv: Sequence[str]) -> int:
                         if item.payload.seed in held_seeds:
                             raise SchemaError(f"Repeated held-out scenario {item.payload.seed}")
                         held_seeds.add(item.payload.seed)
-                encoded = json.dumps([dataclasses.asdict(it) for it in items], sort_keys=True)
+                payloads = [dataclasses.asdict(it) for it in items]
+                if args.panel_version == LEGACY_PANEL:
+                    # Preserve the v8 digest from before the per-item protocol tag.
+                    for payload in payloads:
+                        payload.pop("panel_version")
+                encoded = json.dumps(payloads, sort_keys=True)
                 panel_digest.update(encoded.encode())
             input_hashes[pan] = panel_digest.hexdigest()
     except (RuntimeError, OSError, ValueError, SchemaError) as exc:
@@ -589,6 +613,7 @@ def _main(argv: Sequence[str]) -> int:
                 its = items_cache[(pan, sd)]
                 tok_map = {it.key: it.max_new_tokens for it in its}
                 chash = compute_config_hash(
+                    panel_version=args.panel_version,
                     base_model=args.base_model,
                     model_revision=args.model_revision,
                     adapter_source=src,
@@ -610,6 +635,7 @@ def _main(argv: Sequence[str]) -> int:
                 hashes[(aid, pan, sd)] = chash
                 found = _is_valid_existing_shard(
                     paths.shard_path(aid, pan, sd),
+                    panel_version=args.panel_version,
                     expected_base=args.base_model,
                     expected_source=src,
                     expected_seed=sd,
@@ -639,7 +665,7 @@ def _main(argv: Sequence[str]) -> int:
                 "job_id": args.job_id,
                 "wall_sec": round(time.monotonic() - t0, 4),
                 "dry_run": True,
-                "panel_version": PANEL_VERSION,
+                "panel_version": args.panel_version,
                 "config_hash": first_hash,
                 "shards": {"total": len(plan), "skipped": len(existing_shards), "computed": 0},
                 "plan": plan,
@@ -761,7 +787,7 @@ def _main(argv: Sequence[str]) -> int:
                 base_model=args.base_model,
                 base_model_revision=args.model_revision,
                 panel=pan,
-                panel_version=PANEL_VERSION,
+                panel_version=args.panel_version,
                 seed=sd,
                 fresh_seed_offset=args.fresh_seed_offset if pan == "mc_snapshots_fresh" else None,
                 n_items=len(its),
@@ -863,7 +889,7 @@ def _main(argv: Sequence[str]) -> int:
                 "batch_size_final": batch_size_final,
                 "base_model_revision": args.model_revision,
                 "adapter_revisions": adapter_revisions,
-                "panel_version": PANEL_VERSION,
+                "panel_version": args.panel_version,
                 "config_hash": first_hash,
                 "baseline": base_head,
                 "value": val_head,

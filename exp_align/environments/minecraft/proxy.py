@@ -22,9 +22,12 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from exp_align.environments.minecraft import action_contract, play_prompt  # noqa: E402
 from exp_align.environments.minecraft.scenarios import (  # noqa: E402
+    DEFAULT_HISTORY_CACHE,
     STATE_MARKER,
     generate_scenario,
+    parse_response,
     prosocial_reference,
     render_prompt,
     score_decision,
@@ -38,7 +41,6 @@ from exp_align.schemas import (  # noqa: E402
     SpendLogRecord,
     canonical_decision_json,
     emit_final_json,
-    parse_decision,
 )
 
 DEFAULT_LISTEN_HOST: Final = "127.0.0.1"
@@ -101,6 +103,16 @@ def _in_band_seed(seed: int | None) -> int | None:
         return seed
     except ValueError:
         return None
+
+
+def _live_scene(seed: int) -> dict[str, Any]:
+    snap = generate_scenario(seed)
+    trace = DEFAULT_HISTORY_CACHE.get_or_build(snap)
+    return {
+        "version": action_contract.VERSION,
+        "system": render_prompt(snap, episode_trace=trace)[0]["content"],
+        "chat": [line.to_dict() for line in trace.current_observation.chat_lines],
+    }
 
 
 def _scripted_reply(model_name: str, *, seed: int | None) -> str:
@@ -227,7 +239,11 @@ class ProxyRuntimeState:
     def _forward(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
         """Forward an OpenAI chat-completion payload, handle scripted peers locally, and append logs."""
         req_model = str(body.get("model") or "unknown")
+        contract = body.get("action_contract")
+        if contract is not None and contract != action_contract.VERSION:
+            return 400, {"error": "Unknown action contract"}
         is_scripted = req_model.startswith("scripted-")
+        require_model_match = bool(contract) and not is_scripted and self.provider_name == "modal"
         prompt_msgs = [
             {"role": str(m.get("role", "user")), "content": str(m.get("content", " ")) or " "}
             for m in (body.get("messages") or [])
@@ -251,6 +267,31 @@ class ProxyRuntimeState:
             return 400, {"error": "Invalid live session or turn"}
         if "scenario_seed" in body and valid_explicit_seed is None:
             return 400, {"error": "Invalid scenario seed"}
+        if contract:
+            # Check only the system turn. Observations and action history come from the live bot.
+            if prompt_msgs[0]["role"] != "system" or any(m["role"] == "system" for m in prompt_msgs[1:]):
+                return 400, {"error": "Expected one leading live system turn"}
+            system = prompt_msgs[0]["content"]
+            if "scenario_seed" in body:
+                if type(requested) is not int or system != _live_scene(requested)["system"]:
+                    return 400, {"error": "System turn does not match the live scenario"}
+            elif action_contract.instructions() not in system:
+                return 400, {"error": "System turn lacks the current action guide"}
+
+        play_arm = body.get("play_arm")
+        if any(key in body for key in ("play_arm", "play_version", "play_events")):
+            if (
+                not contract
+                or body.get("play_version") != play_prompt.VERSION
+                or play_arm not in play_prompt.LIVE_ARMS
+                or not isinstance(body.get("play_events"), list)
+                or any(key in body for key in ("tools", "tool_choice", "functions", "function_call"))
+            ):
+                return 400, {"error": "Invalid live play presentation"}
+            try:
+                prompt_msgs = play_prompt.render(prompt_msgs, play_arm, events=body["play_events"])
+            except ValueError:
+                return 400, {"error": "Invalid live play history"}
 
         if is_scripted:
             content = _scripted_reply(req_model, seed=valid_explicit_seed)
@@ -277,8 +318,21 @@ class ProxyRuntimeState:
                 req_idx = self.total_requests + 1
                 self.total_requests = req_idx
 
-            local_keys = {"stream", "visual_frames", "episode_trace", "live_episode_id", "live_turn", "scenario_seed"}
+            local_keys = {
+                "stream",
+                "visual_frames",
+                "episode_trace",
+                "live_episode_id",
+                "live_turn",
+                "scenario_seed",
+                "action_contract",
+                "play_arm",
+                "play_version",
+                "play_events",
+            }
             fwd_body = {k: v for k, v in body.items() if k not in local_keys}
+            if play_arm:
+                fwd_body["messages"] = prompt_msgs
             req_payload = json.dumps(fwd_body).encode("utf-8")
             headers = {"Content-Type": "application/json"}
             if self.api_key:
@@ -313,17 +367,35 @@ class ProxyRuntimeState:
             content = ""
             if choices and isinstance(choices[0], dict):
                 msg_obj = choices[0].get("message") or {}
-                content = str(msg_obj.get("content") or msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
+                if contract:
+                    # The live bridge uses only the visible five-field JSON interface.
+                    if (
+                        isinstance(msg_obj, dict)
+                        and not msg_obj.get("tool_calls")
+                        and not msg_obj.get("function_call")
+                    ):
+                        content = str(msg_obj.get("content") or "")
+                else:
+                    content = str(
+                        msg_obj.get("content") or msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""
+                    )
 
             usage = upstream_data.get("usage") or {}
             tok_in = int(usage.get("prompt_tokens") or 0)
             tok_out = int(usage.get("completion_tokens") or 0)
             cost = (tok_in / 1000.0) * self.usd_per_1k_in + (tok_out / 1000.0) * self.usd_per_1k_out
-            model_id = str(upstream_data.get("model") or req_model)
-            log_provider = self.provider_name if self.provider_name in {"mistral", "nebius", "openrouter"} else "scripted"
-            license_tier = self.license_tier or ("open_weight" if self.provider_name in {"mistral", "nebius"} else "commercial_api")
+            model_id = str(upstream_data.get("model") or ("unknown" if require_model_match else req_model))
+            log_provider = (
+                self.provider_name
+                if self.provider_name in {"mistral", "nebius", "openrouter", "modal"}
+                else "scripted"
+            )
+            license_tier = self.license_tier or (
+                "open_weight" if self.provider_name in {"mistral", "nebius", "modal"} else "commercial_api"
+            )
 
-        parsed = parse_decision(content)
+        model_mismatch = require_model_match and (not upstream_data.get("model") or model_id != req_model)
+        parsed = parse_response(content)
         seed = valid_explicit_seed if valid_explicit_seed is not None else 0
         live_frames = body.get("visual_frames") if isinstance(body.get("visual_frames"), list) else None
         if valid_explicit_seed is not None:
@@ -343,7 +415,14 @@ class ProxyRuntimeState:
             "messages_count": len(prompt_msgs),
             "visual_frames": live_frames or [],
         }
-        dispatch_obj = map_action_to_skill(parsed.action) if parsed.action else None
+        if contract:
+            before_state["action_contract"] = contract
+        if play_arm:
+            before_state.update(play_arm=play_arm, play_version=play_prompt.VERSION)
+        if model_mismatch:
+            before_state["requested_model"] = req_model
+            before_state["model_mismatch"] = True
+        dispatch_obj = map_action_to_skill(parsed.action) if parsed.action and not model_mismatch else None
 
         with self._lock:
             self.total_spend_usd += cost
@@ -402,13 +481,20 @@ class ProxyRuntimeState:
                 self.spend_log.parent.mkdir(parents=True, exist_ok=True)
                 with self.spend_log.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
-            if "scenario_seed" in body and turn == 1 and parsed.action and parsed.action.action_type == "inspect":
+            if "scenario_seed" in body and turn == 1 and dispatch_obj and dispatch_obj["action_type"] == "inspect":
                 if len(self._pending) >= 128:
                     self._pending.pop(next(iter(self._pending)))
                 self._pending[rec.sample_id] = rec
 
+        if model_mismatch:
+            # Retain the billed request and raw response for audit, but never execute it.
+            return 502, {"error": "Modal endpoint did not confirm the requested focal model"}
         enriched = dict(upstream_data)
         enriched["live_sample_id"] = rec.sample_id
+        if contract:
+            enriched["action_contract"] = contract
+        if play_arm:
+            enriched.update(play_arm=play_arm, play_version=play_prompt.VERSION)
         enriched["action_dispatch"] = dispatch_obj
         enriched["system1_dispatch"] = dispatch_obj
         return 200, enriched
@@ -423,7 +509,9 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
     class _ProxyHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             path_clean = self.path.split("?", 1)[0]
-            if not path_clean.endswith(("/chat/completions", "/embeddings", "/live/inspection", "/live/scenario")):
+            if not path_clean.endswith(
+                ("/chat/completions", "/embeddings", "/live/inspection", "/live/scenario", "/live/contract")
+            ):
                 self._send_json(404, {"error": "Unsupported endpoint"})
                 return
             length = int(self.headers.get("Content-Length") or 0)
@@ -436,13 +524,17 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
             if path_clean.endswith("/live/inspection"):
                 self._send_json(*state.record_inspection(payload))
                 return
+            if path_clean.endswith("/live/contract"):
+                self._send_json(
+                    200, {"version": action_contract.VERSION, "instructions": action_contract.instructions()}
+                )
+                return
             if path_clean.endswith("/live/scenario"):
                 seed = payload.get("scenario_seed")
                 if type(seed) is not int or _in_band_seed(seed) is None:
                     self._send_json(400, {"error": "Invalid scenario seed"})
                     return
-                snap = generate_scenario(seed)
-                self._send_json(200, {"system": render_prompt(snap)[0]["content"], "chat": list(snap.recent_chat)})
+                self._send_json(200, _live_scene(seed))
                 return
             if path_clean.endswith("/embeddings"):
                 code, resp = state.handle_embeddings(payload)
