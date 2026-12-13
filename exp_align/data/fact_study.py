@@ -87,7 +87,7 @@ def evaluate(path, reply):
         return result, step
     s = path.step.state
     action = DecisionAction(**result["action"])
-    if path.depth == 1 and m2.is_chest_inspection(s, action):
+    if path.depth == 1 and m2.is_chest_inspection(s, action, legacy=path.legacy_inspection):
         step = m2.branch.Step(replace(s, turn=s.turn + 1, chest_seen_turn=None), "need_pickup", None)
     elif path.kind == "order" and s.oracle_truth["expected_action"] == "trade":
         return result, step
@@ -164,7 +164,7 @@ def _experiment(spec, call, save):
             for draw in range(DRAWS):
                 for side in SIDES if (index + draw) % 2 == 0 else reversed(SIDES):
                     s = getattr(pair, side)
-                    path = m2.PathState(pair.kind, s.seed, draw, m2.start(s), pairs.history(s))
+                    path = m2.PathState(pair.kind, s.seed, draw, m2.start(s), pairs.history(s), legacy_inspection=True)
                     wave.append((pair.key, side, path))
         while wave:
             requests = [("masked", m2.messages("masked", p.history)) for _, _, p in wave]

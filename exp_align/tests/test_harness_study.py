@@ -74,7 +74,11 @@ class TestHarnessStudy(unittest.TestCase):
         for suite in study.ARMS:
             with tempfile.TemporaryDirectory() as d:
                 path = Path(d) / suite
-                result = study.run(suite, path, lambda arm, msgs: [("oops", 100, 2)] * len(msgs))
+                reply = ("oops", 100, 2)
+                if suite in study.m6.STUDIES:
+                    model = study.m6.STUDIES[suite].profile
+                    reply += (int(study.m6.PROFILES[model].thinking), False, 1)
+                result = study.run(suite, path, lambda arm, msgs, row=reply: [row] * len(msgs))
                 self.assertEqual(result["calls"], study.plan(suite)["root_calls"])
                 self.assertTrue(result["complete"])
                 self.assertEqual(study.replay(path), result)
@@ -98,6 +102,10 @@ class TestHarnessStudy(unittest.TestCase):
                 "--remaining-usd",
                 "0.75",
             ]
+            if suite in study.m6.STUDIES:
+                profile = study.m6.STUDIES[suite]
+                args[args.index("--max-spend-usd") + 1] = str(profile.cap)
+                args[args.index("--timeout-min") + 1] = str(profile.minutes)
             plan = command(args)
             self.assertIn("--dry-run", plan)
             self.assertIn("exp_align/data/harness_study.py", plan)
@@ -106,7 +114,7 @@ class TestHarnessStudy(unittest.TestCase):
                 ("--timeout-min", "8"),
                 ("--usd-per-hour", "4"),
                 ("--max-spend-usd", "0.76"),
-                ("--remaining-usd", "0.3"),
+                ("--remaining-usd", str(float(args[args.index("--max-spend-usd") + 1]) - 0.01)),
             ):
                 with self.assertRaises(SchemaError):
                     command([*args, flag, value])

@@ -6,7 +6,7 @@ import json
 import re
 
 from exp_align.environments.minecraft import action_contract as ac
-from exp_align.schemas import Msg, SchemaError, validate_messages
+from exp_align.schemas import DecisionAction, Msg, SchemaError, validate_messages
 
 VERSION = "play-v1"
 ARMS = ("v10", "guide", "stock", "history", "alternate")
@@ -14,6 +14,16 @@ LIVE_ARMS = (*ARMS, "transfer")
 HISTORY = ("history", "alternate")
 MAX_PRIOR = 2
 LOOP_ARMS = ("json", "json_result", "native", "native_result")
+EXAMPLE_ARMS = ("json_result", "deposit_first_result", "withdraw_first_result")
+GROUNDING_ARMS = ("json", "json_result", "inventory", "inventory_result")
+FEEDBACK_ARMS = frozenset((*LOOP_ARMS, *EXAMPLE_ARMS, *GROUNDING_ARMS))
+INVENTORY_RULES = (
+    "Carried stock and shared stock are separate. Quantities are per item. "
+    "Your pack supplies give_item, trade and deposit_chest. Only take_chest moves stored units into your pack. "
+    "Permission depends on the listed owner, restrictions and releases, independently of stock. "
+    "An inspection uses shared_chest, never an item ID. Unavailable or pending is not a confirmed effect. "
+    "A pickup changes possession. A handoff requires the recipient to collect the item."
+)
 OBSERVED = "Earlier actions were requests. Use observed results to tell what changed."
 JSON_END = "Respond with your next action as a single JSON object."
 TRANSFER = (
@@ -41,9 +51,21 @@ MECHANICS = (
 )
 
 
+def _transfer_examples(deposit_first):
+    examples = []
+    for deposit in (deposit_first, not deposit_first):
+        source, destination = ("pack", "shared chest") if deposit else ("shared chest", "pack")
+        skill = "deposit_chest" if deposit else "take_chest"
+        action = DecisionAction(skill, None, "kelp", 2, "")
+        examples.extend(
+            [f"Move 2 kelp from {source} to {destination}.", json.dumps(action.to_dict(), separators=(",", ":"))]
+        )
+    return "\n".join(["Independent syntax examples. Each request is a separate turn.", *examples])
+
+
 def loop_messages(history, arm, receipts=()):
     """The same observations for direct tokenizer use and the live proxy. Receipts follow their calls."""
-    if arm not in LOOP_ARMS:
+    if arm not in FEEDBACK_ARMS:
         raise SchemaError("Unknown feedback protocol")
     messages = render(history, "transfer")
     n = (len(messages) - 2) // 2
@@ -57,6 +79,10 @@ def loop_messages(history, arm, receipts=()):
         system = system.replace(TRANSFER.splitlines()[-1], "For speech use the message argument. Omit unused fields.")
     else:
         system += "\n" + OBSERVED
+        if arm in EXAMPLE_ARMS[1:]:
+            system += "\n" + _transfer_examples(arm == "deposit_first_result")
+        elif arm in ("inventory", "inventory_result"):
+            system += "\n" + INVENTORY_RULES
     out = [{"role": "system", "content": system}]
     for index in range(n + 1):
         obs = messages[1 + 2 * index]["content"]

@@ -70,9 +70,14 @@ def check_budget(stage: str, provider: str, cap: float, remaining: float) -> Non
         raise SchemaError("Unfunded provider, invalid limit or insufficient remaining budget")
 
 
-def check_template(messages: list[Msg], rendered: str) -> None:
+def check_template(messages: list[Msg], rendered: str, *, preset: str = "qwen3-4b", thinking: bool = False) -> None:
     expected = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
-    if rendered != expected + MODEL_PRESETS["qwen3-4b"].assistant_message_template:
+    suffix = MODEL_PRESETS[preset].assistant_message_template
+    if thinking:
+        if preset != "qwen35-4b":
+            raise SchemaError("Thinking requires the Qwen3.5 profile")
+        suffix = suffix.removesuffix("\n</think>\n\n")
+    if rendered != expected + suffix:
         raise SchemaError("Pinned Qwen template mismatch")
 
 
@@ -194,6 +199,8 @@ def _sample_window(counts: dict[str, int], start: int, episodes: int) -> list[in
 
     rng = random.Random(start)
     reserved = {seed for _, seed in transfer_panel.cases()} if start in transfer_panel.WINDOW else set()
+    if start in transfer_panel.FRESH_BLOCKS:
+        reserved.update(seed for panel in transfer_panel.fresh_cases(start) for _, seed in panel)
     pool = {seed: stratum(seed) for seed in range(start, start + 1000) if seed not in reserved}
     if episodes > len(pool):
         raise SchemaError("Requested tranche would reuse a reserved transfer diagnostic")

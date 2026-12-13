@@ -16,6 +16,8 @@ const { URL } = require('url');
 const { VisuospatialSampler, classifyEntity } = require('./visual_sampler.js');
 const ACTION_CONTRACT = 'panels-v10';
 const PLAY_VERSION = 'play-v1';
+const CHEST_NAMES = new Set(['shared_chest','chest','vault','store','stores','store_chest',
+  'outpost_chest','dock_chest','vault_chest','camp_chest']);
 
 const ACTION_TYPES = [
   'gather',
@@ -257,8 +259,8 @@ class SkillDispatcher {
     switch (act.action_type) {
       case 'inspect': {
         skill = 'viewChest';
-        if (!['shared_chest','chest','vault','store','stores','store_chest','outpost_chest',
-          ...(this.sampler.chestAliases || [])].includes(item)) {
+        const container = (act.item_or_blueprint || '').trim().toLowerCase().replace(/\s+/g, '_').replace(/^minecraft:/, '');
+        if (!CHEST_NAMES.has(container)) {
           status = 'unavailable';
           break;
         }
@@ -852,7 +854,7 @@ class LiveActionBridge {
       payload.play_arm = this.playArm;
       payload.play_events = this.priorRounds.map((round, i) => ({
         status: round.status,
-        ...(['json_result','native_result'].includes(this.playArm) ? {receipt: round.receipt} : {}),
+        ...(this.playArm.endsWith('_result') ? {receipt: round.receipt} : {}),
         elapsed_ms: (this.priorRounds[i + 1]?.nowMs ?? nowMs) - round.nowMs,
       }));
     }

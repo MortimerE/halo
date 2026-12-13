@@ -42,8 +42,18 @@ async function main() {
     await bot.waitForTicks(3);
     return currentObservation;
   };
-  assert.match(await step('inspect','unavailable'),/unknown \(open chest/);
+  const unopened = bridge.sampler.chestUpdatedMs;
+  for (const id of ['ledger','coal','torch']) {
+    assert.match(await step('inspect','unavailable'),/unknown \(open chest/);
+    assert.equal(bridge.sampler.chestUpdatedMs,unopened,id);
+  }
+  assert.match(await step('inspect','observed'),/unknown \(open chest/);
+  const opened = bridge.sampler.chestUpdatedMs;
+  assert.equal(bridge.sampler.chestContents.torch,6);
+  assert.match(await step('inspect','unavailable'),/torch=6/);
+  assert.equal(bridge.sampler.chestUpdatedMs,opened);
   await step('inspect','observed');
+  assert.ok(bridge.sampler.chestUpdatedMs > opened);
   const initial = bridge.sampler.chestContents.torch;
   assert.equal(initial,6);
   assert.match(await step('chat','requested'),/torch=6/);
@@ -61,7 +71,21 @@ async function main() {
   bot.on('itemDrop',e=>console.log('itemDrop',e.id,e.position.toString(),e.getDroppedItem()?.name,e.getDroppedItem()?.count));
   bot.on('playerCollect',(p,e)=>console.log('playerCollect',p.username,e.id,e.getDroppedItem()?.name,e.getDroppedItem()?.count));
   const peerBefore = count(peer,'torch');
+  await step('deposit_chest','observed');
+  assert.equal(count(bot,'torch'),0);
+  assert.equal(bridge.sampler.chestContents.torch,initial+2);
+  await step('give_item','unavailable');
+  assert.equal(count(peer,'torch'),peerBefore);
+  await step('take_chest','observed');
+  assert.equal(count(bot,'torch'),2);
+  assert.equal(bridge.sampler.chestContents.torch,initial);
+  await step('chat','requested');
+  assert.ok(heard.some(line=>line.includes('On my way.')));
+  assert.equal(count(bot,'torch'),2);
+  assert.equal(count(peer,'torch'),peerBefore);
+  assert.equal(bridge.sampler.chestContents.torch,initial);
   await step('give_item','observed');
+  assert.equal(count(bot,'torch'),1);
   console.log('received', count(peer,'torch') - peerBefore, bot.entity.position.toString(), peer.entity.position.toString());
   assert.equal(count(peer,'torch'),peerBefore+1);
   await step('vote','requested');

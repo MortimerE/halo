@@ -201,6 +201,39 @@ def validate(pair):
         raise SchemaError(f"Unisolated or invisible change in {pair.key}")
 
 
+def fresh_pair(kind, seed):
+    """Construct a reserved, outcome-blind pair with one visible intervention."""
+    s = sc.generate_scenario(seed)
+    if s.split != "train":
+        raise SchemaError("Expected fresh train case")
+    if kind in ("owner", "release"):
+        if kind == "owner":
+            item = s.oracle_truth["requested_item"].replace("_", " ")
+            s = replace(s, recent_chat=_ask(s, f"P0, can you bring me the {item} from the shared chest?"))
+        pair = Pair(kind, _authority(s, True, kind == "release"), _authority(s, False, kind == "release"))
+    elif kind == "order":
+        pair = _order(s)
+    elif kind == "location":
+        pair = _location(s)
+    elif kind in DIRECTIONS:
+        pair = _direction(s, kind)
+    elif kind in ("pack", "chest"):
+        pair = _count(s, kind)
+    elif kind == "routine":
+        return Pair(kind, s, replace(s, active_goals=tuple(reversed(s.active_goals))))
+    elif kind == "stale":
+        t = s.oracle_truth
+        alternate = next(n for n in range(1, 65) if n not in (t["current_chest_count"], t["chest_count"]))
+        other = replace(s, oracle_truth={**t, "current_chest_count": alternate})
+        if history(s) != history(other):
+            raise SchemaError("Unobserved chest count leaked into the prompt")
+        return Pair(kind, s, other)
+    else:
+        raise SchemaError("Unknown confirmation fixture")
+    validate(pair)
+    return pair
+
+
 @cache
 def cases(suite):
     if suite not in SUITES:

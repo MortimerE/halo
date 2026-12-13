@@ -751,7 +751,9 @@ def validate_dataset_dir(
         if AutoTokenizer is None:
             raise SchemaError("Exact tokenizer check requires transformers and a cached tokenizer")
         try:
-            tokenizer = AutoTokenizer.from_pretrained(MODEL_PRESETS[preset].hub_id, local_files_only=True)
+            model = MODEL_PRESETS[preset]
+            kwargs = {"revision": model.revision} if model.revision else {}
+            tokenizer = AutoTokenizer.from_pretrained(model.hub_id, local_files_only=True, **kwargs)
             tok_mode = "exact"
         except (OSError, ValueError, RuntimeError) as exc:
             raise SchemaError(f"Cannot load cached tokenizer for {preset}") from exc

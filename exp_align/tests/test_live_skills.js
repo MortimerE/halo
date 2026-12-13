@@ -25,6 +25,20 @@ function setup() {
   return {bot, calls, sampler, act};
 }
 
+test('only public chest names refresh stock and item names never open a window', async () => {
+  const {act, calls, sampler} = setup();
+  const before = sampler.chestUpdatedMs;
+  for (const target of ['coal','iron_ingot','torch','arrows','ledger']) {
+    assert.equal((await act('inspect',target)).receipt.status,'unavailable');
+    assert.equal(sampler.chestUpdatedMs,before);
+  }
+  assert.deepEqual(calls,[]);
+  for (const target of ['shared chest','minecraft:chest','outpost_chest','dock_chest','vault_chest','camp_chest']) {
+    assert.equal((await act('inspect',target)).receipt.status,'observed',target);
+  }
+  assert.equal(calls.length,6);
+});
+
 test('no substitution for unknown inspection targets, peers or commands', async () => {
   const {calls,act,bot} = setup();
   assert.equal((await act('inspect','ledger')).status,'unavailable');

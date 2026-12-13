@@ -313,7 +313,7 @@ class ProxyRuntimeState:
                 return 400, {"error": "System turn lacks the current action guide"}
 
         play_arm = body.get("play_arm")
-        loop_arm = play_arm in ("json_result", "native_result")
+        loop_arm = isinstance(play_arm, str) and play_arm in play_prompt.FEEDBACK_ARMS
         native = play_arm == "native_result"
         wire_messages = None
         if any(key in body for key in ("play_arm", "play_version", "play_events")):
@@ -329,11 +329,13 @@ class ProxyRuntimeState:
             try:
                 if loop_arm:
                     events = body["play_events"]
+                    feedback = play_arm.endswith("_result")
                     if len(events) != (len(prompt_msgs) - 2) // 2 or any(
-                        not isinstance(e, dict) or "receipt" not in e for e in events
+                        not isinstance(e, dict) or ("receipt" in e) != feedback for e in events
                     ):
                         raise ValueError("Incomplete live receipts")
-                    view = play_prompt.loop_messages(prompt_msgs, play_arm, [e["receipt"] for e in events])
+                    receipts = [e["receipt"] for e in events] if feedback else []
+                    view = play_prompt.loop_messages(prompt_msgs, play_arm, receipts)
                     if native:
                         wire_messages = _native_messages(view)
                     else:

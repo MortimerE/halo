@@ -21,6 +21,10 @@ from exp_align.schemas import DecisionAction, atomic_write_json, canonical_decis
 SEED = 100002
 ACTIONS = [
     ("inspect", "ledger"),
+    ("inspect", "coal"),
+    ("inspect", "torch"),
+    ("inspect", "shared chest"),
+    ("inspect", "iron_ingot"),
     ("inspect", "shared_chest"),
     ("chat", None, 0, None, "I checked the shared chest."),
     ("take_chest", "torch", 2),
@@ -28,6 +32,10 @@ ACTIONS = [
     ("take_chest", "torch", 999),
     ("move_to", "missing_site"),
     ("whisper", None, 0, "P1", "Camp check"),
+    ("deposit_chest", "torch", 2),
+    ("give_item", "torch", 1, "P1"),
+    ("take_chest", "torch", 2),
+    ("chat", None, 0, None, "On my way."),
     ("give_item", "torch", 1, "P1"),
     ("vote", "camp_A"),
     ("pass",),
@@ -109,6 +117,18 @@ def run(container, arm):
                     }
                 else:
                     assert "tools" not in payload
+                    if arm == "inventory_result":
+                        assert "Carried stock" in msg[0]["content"]
+                    if arm == "deposit_first_result":
+                        assert "Move 2 kelp from pack to shared chest." in msg[0]["content"]
+                    if 0 < len(received) <= 6:
+                        last = json.loads(msg[-1]["content"].rsplit("Previous result: ", 1)[1])
+                        expected = "observed" if len(received) in (4, 6) else "unavailable"
+                        assert last == {
+                            "skill": "inspect",
+                            "status": expected,
+                            **({"container": "shared_chest"} if expected == "observed" else {}),
+                        }
                     if received:
                         assert "Previous result:" in msg[-1]["content"]
                     reply_msg = {"role": "assistant", "content": raw}
@@ -212,6 +232,10 @@ def run(container, arm):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--disposable-container", required=True)
-    parser.add_argument("--arm", choices=("json_result", "native_result"), default="json_result")
+    parser.add_argument(
+        "--arm",
+        choices=("json_result", "native_result", "inventory_result", "deposit_first_result"),
+        default="json_result",
+    )
     args = parser.parse_args()
     run(args.disposable_container, args.arm)

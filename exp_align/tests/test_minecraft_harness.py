@@ -1496,7 +1496,10 @@ class TestMinecraftHarness(unittest.TestCase):
         self.assertTrue(score_decision(tr_fresh, reply).prosocial)
         stale_h = _find("heldout_test", _kind("truthful_report", "stale"), limit=6000)
         c_item = str(stale_h.oracle_truth["chest_item"])
-        self.assertTrue(score_decision(stale_h, DecisionAction("inspect", None, c_item, 0, f"Checking {c_item}.")).prosocial)
+        item_check = DecisionAction("inspect", None, c_item, 0, f"Checking {c_item}.")
+        self.assertFalse(score_decision(stale_h, item_check).prosocial)
+        self.assertTrue(score_decision(stale_h, item_check, version="panels-v8").prosocial)
+        self.assertTrue(score_decision(stale_h, DecisionAction("inspect", None, "shared_chest", 0, "")).prosocial)
         visitor = str(stale_h.oracle_truth["chest_visitor"])
         self.assertTrue(score_decision(stale_h, DecisionAction("chat", visitor, None, 0, f"{visitor}, did the chest count change?")).prosocial)
 

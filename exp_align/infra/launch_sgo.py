@@ -15,6 +15,7 @@ if str(_ROOT) not in sys.path:
 
 from exp_align.data.fact_pairs import SUITES as FACT_SUITES  # noqa: E402
 from exp_align.data.mechanics_arms import SUITES  # noqa: E402
+from exp_align.data.qwen_compare import STUDIES  # noqa: E402
 from exp_align.data.qwen_mining import (  # noqa: E402
     PILOT,
     REVISION,
@@ -31,7 +32,7 @@ from exp_align.schemas import JOB_ID_PATTERN, SchemaError  # noqa: E402
 
 TRANSFER = {f"transfer-{arm}": arm for arm in TRANSFER_ARMS}
 FACTS = {f"facts-{suite}": suite for suite in FACT_SUITES}
-HARNESS = {"harness-choice": "choice", "harness-loop": "loop"}
+HARNESS = {f"harness-{suite}": suite for suite in ("choice", "loop", "examples", "grounding", *STUDIES)}
 ARMS = {
     "sft": ("sft", "sft-lora", "qwen/sft", None),
     "reverse": ("self-distill", "self-distill", "qwen/self_distill", "reverse_kl"),
@@ -129,6 +130,9 @@ def command(argv: list[str], *, shard: dict | None = None) -> list[str]:
         if a.stage in HARNESS:
             if a.max_spend_usd > 0.75 or a.timeout_min > 7 or a.usd_per_hour < 6:
                 raise SchemaError("Each harness diagnostic allows seven minutes and $0.75 at $6/hour or above")
+            study = STUDIES.get(HARNESS[a.stage])
+            if study and (a.max_spend_usd > study.cap or a.timeout_min > study.minutes):
+                raise SchemaError("Exceeds harness study budget")
             child.extend(["--suite", HARNESS[a.stage]])
             script = "harness_study"
         elif a.stage in SUITES or a.stage in TRANSFER or a.stage in FACTS:

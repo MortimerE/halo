@@ -53,6 +53,7 @@ from exp_align.eval.panels import (  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     ADAPTER_ID_PATTERN,
     BASE_ADAPTER_ID,
+    MODEL_PRESETS,
     PANELS,
     PHASE_BUDGET_SEC,
     SCHEMA_VERSION,
@@ -64,6 +65,8 @@ from exp_align.schemas import (  # noqa: E402
     atomic_write_json,
     emit_final_json,
 )
+
+QWEN35 = MODEL_PRESETS["qwen35-4b"]
 
 
 def _sha256_file(path: Path) -> str:
@@ -218,6 +221,8 @@ def compute_config_hash(
         "max_new_tokens": max_tokens_by_key,
         "batch_size": batch_size,
     }
+    if base_model == QWEN35.hub_id:
+        payload["qwen35_mode"] = "text-nonthinking-v1"
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -350,7 +355,8 @@ def _load_model_for_eval(
     """Select CausalLM vs ImageTextToText and load with v5 dtype= and low-RAM device_map."""
     assert AutoModelForCausalLM is not None
     cls = AutoModelForCausalLM
-    if AutoConfig is not None and AutoModelForImageTextToText is not None:
+    # Match Halo text_only_model and its model.layers LoRA paths on the M6 candidate.
+    if base_model != QWEN35.hub_id and AutoConfig is not None and AutoModelForImageTextToText is not None:
         cfg = AutoConfig.from_pretrained(base_model, **tok_kwargs)
         archs = getattr(cfg, "architectures", None) or []
         if getattr(cfg, "vision_config", None) is not None or any(
@@ -399,10 +405,14 @@ def _generate_hf(
     # The diagnostic runner supplies the exact checked tool-template text it records.
     if rendered_prompts is not None and len(rendered_prompts) != len(items):
         raise ValueError("Expected one rendered prompt per item")
+    kwargs = {"enable_thinking": False} if getattr(tokenizer, "name_or_path", None) == QWEN35.hub_id else {}
     rendered = (
         list(rendered_prompts)
         if rendered_prompts is not None
-        else [tokenizer.apply_chat_template(it.messages, tokenize=False, add_generation_prompt=True) for it in items]
+        else [
+            tokenizer.apply_chat_template(it.messages, tokenize=False, add_generation_prompt=True, **kwargs)
+            for it in items
+        ]
     )
     raw_ids = [tokenizer(txt, add_special_tokens=False)["input_ids"] for txt in rendered]
     order = sorted(range(len(items)), key=lambda idx: len(raw_ids[idx]), reverse=True)
@@ -598,6 +608,8 @@ def _main(argv: Sequence[str]) -> int:
 
     mock = args.mock_model is not None
     try:
+        if args.base_model == QWEN35.hub_id and not args.model_revision:
+            args.model_revision = QWEN35.revision
         args.model_revision = _resolve_revision(args.base_model, args.model_revision, mock=mock, dry_run=args.dry_run)
         adapter_revisions = {
             aid: _resolve_revision(src, None, mock=mock, dry_run=args.dry_run) for aid, src in adapter_specs

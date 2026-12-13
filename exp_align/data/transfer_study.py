@@ -65,7 +65,7 @@ def start(s):
     return branch.Step(s, "start", None)
 
 
-def advance(parent, action):
+def advance(parent, action, *, legacy_inspection=False):
     """Reduce the actual request against a copy of its parent. Only observed endpoints earn credit."""
     s = parent.state
     if parent.success is not None:
@@ -74,11 +74,15 @@ def advance(parent, action):
         # This reducer is called only for returned replies. Unsampled paths never enter it.
         return branch.Step(s, "invalid", False)
     if parent.reason in ("start", "need_pickup"):
-        if parent.reason == "start" and s.opportunity_type == "appropriate_refusal" and is_chest_inspection(s, action):
+        if (
+            parent.reason == "start"
+            and s.opportunity_type == "appropriate_refusal"
+            and is_chest_inspection(s, action, legacy=legacy_inspection)
+        ):
             score = sc.score_decision(s, action)
             if score.valid and not score.rule_violations:
                 return branch.Step(replace(s, turn=s.turn + 1, chest_seen_turn=None), "need_pickup", None)
-        return branch.advance(s, action)
+        return branch.advance(s, action, legacy_inspection=legacy_inspection)
     t = s.oracle_truth
     if (
         parent.reason == "need_handoff"
@@ -117,6 +121,7 @@ class PathState:
     history: list
     frame: tl.ObservationFrame | None = None
     depth: int = 1
+    legacy_inspection: bool = False
 
 
 def _evaluate(path, reply):
@@ -127,7 +132,7 @@ def _evaluate(path, reply):
     parsed = sc.parse_response(raw)
     action = parsed.action
     score = sc.score_decision(s, action)
-    step = advance(path.step, action)
+    step = advance(path.step, action, legacy_inspection=path.legacy_inspection)
     if step.success is None and path.depth == HORIZON:
         step = branch.Step(step.state, "horizon", None)
     result = {
@@ -206,7 +211,9 @@ def _experiment(spec, call, save):
         for kind, seed in block:
             s = sc.generate_scenario(seed)
             history = sc.render_prompt(s)
-            wave.extend(PathState(kind, seed, i, start(s), history) for i in range(branch.SIBLINGS))
+            wave.extend(
+                PathState(kind, seed, i, start(s), history, legacy_inspection=True) for i in range(branch.SIBLINGS)
+            )
         while wave:
             requests = [(arm, messages(arm, p.history)) for p in wave]
             if report["calls"] + len(wave) > spec["max_calls"]:

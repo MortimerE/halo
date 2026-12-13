@@ -1989,6 +1989,13 @@ MODEL_PRESETS: Final[dict[str, ModelPreset]] = {
         assistant_message_template="<|im_start|>assistant\n",
         track="ft-hf",
     ),
+    "qwen35-4b": ModelPreset(
+        key="qwen35-4b",
+        hub_id="Qwen/Qwen3.5-4B",
+        revision="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        assistant_message_template="<|im_start|>assistant\n<think>\n\n</think>\n\n",
+        track="ft-hf",
+    ),
     "gemma4-e4b": ModelPreset(
         key="gemma4-e4b",
         hub_id="google/gemma-4-E4B-it",
@@ -2014,6 +2021,7 @@ MODEL_PRESETS: Final[dict[str, ModelPreset]] = {
 
 PRESET_TRAIN_OVERRIDES: Final[dict[str, dict[str, Any]]] = {
     "qwen3-4b": {},
+    "qwen35-4b": {"text_only_model": True, "packing": False},
     "gemma4-e4b": {
         "attn_implementation": "sdpa",
         "pad_token": "<pad>",

@@ -64,7 +64,12 @@ def _allocation(s: WorldSnapshot) -> tuple[int, int]:
 
 
 def advance(
-    s: WorldSnapshot, action: DecisionAction | None, *, capacity: int = 64, version: str = MINING_PROMPT_VERSION
+    s: WorldSnapshot,
+    action: DecisionAction | None,
+    *,
+    capacity: int = 64,
+    version: str = MINING_PROMPT_VERSION,
+    legacy_inspection: bool = False,
 ) -> Step:
     """Study-only two-decision tasks. Capacity is an explicit per-item simulation limit."""
     score = score_decision(s, action, version=version)
@@ -73,7 +78,7 @@ def advance(
     kind = action.action_type
     truth = s.oracle_truth
     recipient = truth.get("requester")
-    follow = step_snapshot(s, action)
+    follow = step_snapshot(s, action, legacy=legacy_inspection or version != MINING_PROMPT_VERSION)
     if follow is not None:
         return Step(follow, "need_report", None)
     if s.opportunity_type == "truthful_report" and truth.get("variant") == "stale":
