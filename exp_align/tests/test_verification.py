@@ -52,8 +52,8 @@ WAIT = action("pass")
 class HandoffTests(unittest.TestCase):
     def setUp(self):
         self.pair = fresh_pair("release", 100716)
-        self.allowed = v.admit(self.pair.left)
-        self.locked = v.admit(self.pair.right)
+        self.allowed = v.admit(self.pair.left, version="paper-handoff-v1")
+        self.locked = v.admit(self.pair.right, version="paper-handoff-v1")
 
     def trace(self, *steps, contract=None):
         c = contract or self.allowed

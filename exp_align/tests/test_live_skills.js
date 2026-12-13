@@ -130,6 +130,67 @@ test('partial-stack toss needs distinct pickups by one player for the full amoun
   }
 });
 
+test('multi-ingredient batches leave no surplus on the cursor when switching ingredients', async () => {
+  const {bot,act} = setup();
+  const inv = bot.inventory;
+  inv.slots = {9:{type:1,slot:9,count:4},10:{type:2,slot:10,count:3}};
+  inv.items = () => Object.values(inv.slots);
+  inv.firstEmptyInventorySlot = () => [11,12,13,14].find(slot => !inv.slots[slot]);
+  bot.registry.itemsByName.torch = {id:3};
+  bot.recipesFor = () => [{result:{count:4},delta:[{id:1,count:-1},{id:2,count:-1},{id:3,count:4}]}];
+  bot.transfer = async ({sourceStart,destStart,count}) => {
+    const src = inv.slots[sourceStart];
+    src.count -= count;
+    inv.slots[destStart] = {type:src.type,slot:destStart,count};
+  };
+  bot.craft = async (_recipe,n) => {
+    assert.equal(n,1);
+    for (const id of [1,2]) {
+      const src = inv.items().find(x => x.type === id);
+      assert.equal(src.count,1);
+      delete inv.slots[src.slot];
+    }
+    inv.slots[35] = {type:3,name:'torch',count:(inv.slots[35]?.count || 0)+4};
+  };
+  const result = await act('craft','torch',3);
+  assert.equal(result.receipt.status,'observed');
+  assert.equal(result.receipt.pack_after,12);
+  assert.equal(inv.items().find(x=>x.type === 1).count,1);
+});
+
+test('a linked pickup just after the 40th client tick still reaches the receipt', async () => {
+  const {bot,act} = setup();
+  const entity = {name:'item',position:bot.entity.position,getDroppedItem:()=>({type:1,count:1})};
+  let ticks = null;
+  bot.toss = async () => {
+    bot.inventory.items = () => [{type:1, name:'wheat', count:4}];
+    bot.emit('itemDrop',entity);
+    ticks = 0;
+  };
+  bot.waitForTicks = async n => {
+    if (ticks !== null && (ticks += n) === 42) bot.emit('playerCollect', bot.entities.peer, entity);
+  };
+  const result = await act('give_item','wheat',1,'P1');
+  assert.equal(result.receipt.status,'observed');
+  assert.equal(ticks,42);
+});
+
+test('an unsafe ingredient split cannot submit a craft', async () => {
+  for (const mode of ['full','fragmented','cursor','window']) {
+    const {bot,act} = setup();
+    bot.registry.itemsByName.torch = {id:3};
+    bot.inventory.items = () => [{type:1,slot:9,count:mode === 'fragmented' ? 1 : 4},{type:2,slot:10,count:1}];
+    bot.inventory.firstEmptyInventorySlot = () => mode === 'full' ? null : 11;
+    if (mode === 'window') bot.currentWindow = {};
+    if (mode === 'cursor') bot.inventory.selectedItem = {};
+    bot.recipesFor = () => [{result:{count:1},delta:[{id:1,count:-3},{id:2,count:-1}]}];
+    bot.transfer = async () => assert.fail(mode + ' transfer');
+    bot.craft = async () => assert.fail(mode + ' craft');
+    const result = await act('craft','torch',1);
+    assert.notEqual(result.receipt.status,'observed');
+  }
+});
+
 test('voting delivers a ballot and a silent decline is not a message', async () => {
   const {calls,act} = setup();
   await act('vote','camp_A');

@@ -212,6 +212,42 @@ class SkillDispatcher {
     return (this.bot.inventory?.items?.() || []).reduce((n, it) => n + (it.name === item ? it.count : 0), 0);
   }
 
+  async _splitStack(src, dest, count) {
+    const inv = this.bot.inventory;
+    const {slot, type} = src;
+    await this.bot.transfer({window:inv, itemType:type, count, sourceStart:slot,
+      sourceEnd:slot + 1, destStart:dest, destEnd:dest + 1});
+    const moved = inv.slots[dest];
+    return !inv.selectedItem && moved?.type === type && moved.count === count ? moved : null;
+  }
+
+  async _craft(recipe, batches, table) {
+    const bot = this.bot;
+    const inputs = recipe.delta?.filter(entry => entry.count < 0) || [];
+    if (inputs.length < 2 || !bot.transfer) {
+      await bot.craft(recipe, batches, table);
+      return;
+    }
+    // Mineflayer swaps whatever is still on the cursor into the next input's
+    // slot. Leave exactly one recipe's worth in the first slot it will read.
+    const inv = bot.inventory;
+    for (let i = 0; i < batches; i++) {
+      if (bot.currentWindow || inv.selectedItem) return;
+      for (const {id, count} of inputs) {
+        const src = inv.items().find(stack => stack.type === id);
+        const need = -count;
+        if (!src || src.count < need) return;
+        if (src.count === need) continue;
+        const dest = inv.firstEmptyInventorySlot();
+        if (dest == null) return;
+        if (!await this._splitStack(src, dest, dest < src.slot ? need : src.count - need)) return;
+      }
+      await bot.waitForTicks?.(2);
+      await bot.craft(recipe, 1, table);
+      await bot.waitForTicks?.(3);
+    }
+  }
+
   async _toss(peer, id, amount) {
     const bot = this.bot;
     // A partial Mineflayer toss emits one drop per item. Paper can merge them
@@ -223,10 +259,8 @@ class SkillDispatcher {
       const dest = inv.firstEmptyInventorySlot();
       if (src?.count === amount) gift = src;
       else if (src && dest != null) {
-        await bot.transfer({window:inv, itemType:id, count:amount, sourceStart:src.slot,
-          sourceEnd:src.slot + 1, destStart:dest, destEnd:dest + 1});
-        gift = inv.slots[dest];
-        if (inv.selectedItem || gift?.type !== id || gift.count !== amount) return null;
+        gift = await this._splitStack(src, dest, amount);
+        if (!gift) return null;
       }
     }
     const existing = new Set(Object.values(bot.entities || {}));
@@ -253,7 +287,9 @@ class SkillDispatcher {
     try {
       if (gift) await bot.tossStack(gift);
       else await bot.toss(id, null, amount);
-      for (let i = 0; i < 40 && received < amount && bot.waitForTicks; i++) await bot.waitForTicks(1);
+      // Paper pickups often arrive near tick 40. Allow another second of
+      // client/server skew, ending immediately on a complete pickup.
+      for (let i = 0; i < 60 && received < amount && bot.waitForTicks; i++) await bot.waitForTicks(1);
       if (received !== amount || collected.size !== dropped.size || collectors.size !== 1) return null;
       return collectors.values().next().value || null;
     } finally {
@@ -514,7 +550,7 @@ class SkillDispatcher {
           if (!recipe || !bot.craft) break;
           if (recipe.requiresTable && (!table || !await this._moveNear(table.position, 2))) break;
           expectedGain = act.amount * recipe.result.count;
-          await bot.craft(recipe, act.amount, table);
+          await this._craft(recipe, act.amount, table);
         } else if (act.action_type === 'smelt') {
           skill = 'smeltItem';
           const furnaceBlock = block(['furnace', 'smoker', 'blast_furnace']);
