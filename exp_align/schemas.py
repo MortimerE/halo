@@ -110,7 +110,7 @@ PHASE_BUDGET_SEC: Final[dict[str, int]] = {
 }
 
 SIM_BACKENDS: Final = ("minecraft_1_21_6", "snapshot_replay")
-PROVIDERS_EPISODE: Final = ("mistral", "nebius", "openrouter", "scripted")
+PROVIDERS_EPISODE: Final = ("mistral", "nebius", "openrouter", "modal", "scripted")
 PROVIDERS_HEARTBEAT: Final = ("modal", "hf_jobs", "local_pid")
 HEARTBEAT_STATUSES: Final = ("running", "completed", "failed")
 LICENSE_TIERS: Final = ("open_weight", "commercial_api", "scripted")
@@ -426,6 +426,7 @@ class ParseResult:
     action: DecisionAction | None
     valid_json: bool
     error_code: str | None
+    normalized_null_message: bool = False
 
 
 def _unwrap_single_fence(text: str) -> str:
@@ -446,8 +447,8 @@ def _unwrap_single_fence(text: str) -> str:
     return inner
 
 
-def parse_decision(text: str) -> ParseResult:
-    """Parse a raw model string into DecisionAction without raising."""
+def parse_decision(text: str, *, mining: bool = False) -> ParseResult:
+    """Parse a response. Only versioned mining cohorts accept null for optional speech."""
     if not isinstance(text, str):
         return ParseResult(action=None, valid_json=False, error_code="bad_type")
     stripped = text.strip()
@@ -467,6 +468,8 @@ def parse_decision(text: str) -> ParseResult:
         return ParseResult(action=None, valid_json=False, error_code="unknown_key")
 
     norm = dict(obj)
+    if mining and "action_type" in norm and not isinstance(norm["action_type"], str):
+        return ParseResult(action=None, valid_json=False, error_code="bad_type")
     if norm.get("action_type") in ZERO_AMOUNT_ACTIONS and "amount" not in norm:
         norm["amount"] = 0
     if "action_type" in norm and "message" not in norm:
@@ -482,6 +485,13 @@ def parse_decision(text: str) -> ParseResult:
     message = norm["message"]
     thought = norm.get("thought")
 
+    normalized = (
+        mining and message is None and action_type in ACTION_TYPES and action_type not in ("chat", "whisper", "refuse")
+    )
+    if normalized:
+        norm["message"] = message = ""
+    if mining and action_type in ("chat", "whisper") and isinstance(message, str) and not message.strip():
+        return ParseResult(action=None, valid_json=False, error_code="bad_value")
     if not isinstance(action_type, str) or not isinstance(message, str) or not _is_int(amount):
         return ParseResult(action=None, valid_json=False, error_code="bad_type")
     if target_player is not None and not isinstance(target_player, str):
@@ -524,7 +534,7 @@ def parse_decision(text: str) -> ParseResult:
         action = DecisionAction.from_dict(norm)
     except SchemaError:
         return ParseResult(action=None, valid_json=False, error_code="bad_value")
-    return ParseResult(action=action, valid_json=True, error_code=None)
+    return ParseResult(action=action, valid_json=True, error_code=None, normalized_null_message=normalized)
 
 
 def canonical_decision_json(action: DecisionAction, *, keep_thought: bool = False) -> str:

@@ -38,7 +38,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import ENV_VERSION, PROMPT_VERSION  # noqa: E402
+from exp_align.environments.minecraft.scenarios import ENV_VERSION, PROMPT_VERSION, TIMELINE_VERSION  # noqa: E402
 from exp_align.eval.panels import (  # noqa: E402
     PANEL_VERSION,
     EvalItem,
@@ -72,6 +72,47 @@ def _sha256_file(path: Path) -> str:
         while chunk := handle.read(65536):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _resolve_revision(source: str, revision: str | None, *, mock: bool, dry_run: bool) -> str | None:
+    """Pin remote weights once for both shard identity and every load in this run."""
+    if mock or Path(source).is_dir():
+        return revision
+    if revision and re.fullmatch(r"[a-fA-F0-9]{40}", revision):
+        return revision.lower()
+    if dry_run:
+        sys.stderr.write(f"Dry run: unresolved Hub revision for {source}. Resume disabled until runtime pinning.\n")
+        return revision
+    try:
+        from huggingface_hub import HfApi, snapshot_download  # noqa: PLC0415 - optional for local and mock evaluation
+
+        offline_vars = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
+        if any(os.getenv(k, "").upper() in {"1", "ON", "YES", "TRUE"} for k in offline_vars):
+            sha = Path(snapshot_download(repo_id=source, revision=revision, local_files_only=True)).name
+        else:
+            sha = HfApi().model_info(source, revision=revision, timeout=15).sha
+    except Exception as exc:
+        raise SchemaError(
+            f"Cannot pin Hub revision for {source} ({type(exc).__name__}). Check access or use local weights."
+        ) from exc
+    if not isinstance(sha, str) or not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise SchemaError(f"Hub returned no immutable revision for {source}")
+    return sha
+
+
+def _weight_identity(source: str, revision: str | None, mock: bool) -> str | None:
+    """Hash local artifacts once. Mutable Hub references cannot safely reuse previous scores."""
+    root = Path(source)
+    if source and root.is_dir():
+        digest = hashlib.sha256()
+        for path in sorted(root.iterdir()):
+            if path.is_file() and path.suffix in {".json", ".safetensors", ".bin", ".model", ".py", ".jinja", ".txt"}:
+                digest.update(path.name.encode())
+                digest.update(_sha256_file(path).encode())
+        return digest.hexdigest()
+    if mock:
+        return "mock"
+    return revision if revision and re.fullmatch(r"[a-f0-9]{40}", revision) else None
 
 
 def _parse_adapter_specs(raw: str) -> list[tuple[str, str]]:
@@ -144,12 +185,26 @@ def compute_config_hash(
     temperature: float,
     max_tokens_by_key: dict[str, int],
     batch_size: int,
+    input_hash: str,
+    model_hash: str | None,
+    adapter_hash: str | None,
+    mock_mode: str | None,
+    allow_offline: bool,
+    attention: str | None,
 ) -> str:
     """Compute canonical SHA-256 config hash used to validate/skip eval shards."""
     payload: dict[str, Any] = {
         "base_model": base_model,
         "model_revision": model_revision,
         "adapter_source": adapter_source,
+        "adapter_hash": adapter_hash,
+        "model_hash": model_hash,
+        "input_hash": input_hash,
+        "mock_mode": mock_mode,
+        "allow_offline": allow_offline,
+        "attention": attention,
+        "timeline_version": TIMELINE_VERSION,
+        "panel": panel,
         "panel_version": PANEL_VERSION,
         "env_version": ENV_VERSION,
         "prompt_version": PROMPT_VERSION,
@@ -159,7 +214,7 @@ def compute_config_hash(
         "dtype": dtype,
         "temperature": float(temperature),
         "max_new_tokens": max_tokens_by_key,
-        "batch_size": batch_size if float(temperature) > 0.0 else None,
+        "batch_size": batch_size,
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -174,12 +229,16 @@ def _is_valid_existing_shard(
     expected_hash: str,
 ) -> EvalShardResult | None:
     """Return parsed EvalShardResult if existing file is valid and matches current run config."""
-    if not shard_path.is_file():
+    if not shard_path.is_file() or not shard_path.with_suffix(".gen.jsonl").is_file():
         return None
     try:
         data = json.loads(shard_path.read_text(encoding="utf-8"))
         shard = EvalShardResult.from_dict(data)
-    except (OSError, json.JSONDecodeError, SchemaError):
+        with shard_path.with_suffix(".gen.jsonl").open(encoding="utf-8") as generations:
+            ids = {json.loads(line)["item_id"] for line in generations}
+        if len(ids) != shard.n_items:
+            return None
+    except (OSError, KeyError, TypeError, ValueError, SchemaError):
         return None
     if (
         shard.config_hash != expected_hash
@@ -190,6 +249,16 @@ def _is_valid_existing_shard(
     ):
         return None
     return shard
+
+
+def _mc_diagnostics(item: EvalItem, score: ItemScore) -> dict[str, Any]:
+    """Keep replay identifiers and rejection reasons beside the actual model response."""
+    fields: dict[str, Any] = {}
+    if item.variant_id is not None:
+        fields["variant_id"] = item.variant_id
+    if item.panel in {"mc_snapshots_heldout", "mc_snapshots_fresh"}:
+        fields.update(scenario_seed=item.payload.seed, invalid_reason=score.invalid_reason)
+    return fields
 
 
 def _write_shard_atomic(
@@ -216,6 +285,7 @@ def _write_shard_atomic(
                 "score": sc.score,
                 "invalid": sc.invalid,
                 "n_tokens": int(ntok),
+                **_mc_diagnostics(it, sc),
             }
             handle.write(json.dumps(row, sort_keys=True) + "\n")
         handle.flush()
@@ -358,7 +428,7 @@ def _generate_hf(
             with torch.inference_mode():
                 out_ids = model.generate(**enc, generation_config=gen_cfg)
             for row_i, orig_idx in enumerate(slice_idx):
-                new_toks = out_ids[row_i, input_len:].tolist()
+                new_toks = out_ids[row_i, input_len : input_len + items[orig_idx].max_new_tokens].tolist()
                 if eos_set:
                     for pos_tok, tok in enumerate(new_toks):
                         if tok in eos_set:
@@ -385,7 +455,7 @@ def _generate_hf(
 
 def _main(argv: Sequence[str]) -> int:
     """CLI entry point for sharded 3-seed evaluation runner."""
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # noqa: UP036 - these CLIs can run outside the Python 3.12 image
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
     t0 = time.monotonic()
@@ -442,8 +512,17 @@ def _main(argv: Sequence[str]) -> int:
             sys.stderr.write(f"Unknown panel {p!r}\n")
             return 2
 
+    if not seeds or len(set(seeds)) != len(seeds) or not panels or len(set(panels)) != len(panels):
+        sys.stderr.write("Expected nonempty, distinct seeds and panels.\n")
+        return 2
+    if primary_adapter and primary_adapter not in dict(adapter_specs):
+        sys.stderr.write("Primary adapter is missing from --adapters.\n")
+        return 2
     sizes = PanelSizes().scaled(args.panel_scale)
-    snapshots_sha = _sha256_file(args.snapshots_file) if args.snapshots_file and args.snapshots_file.exists() else None
+    if args.snapshots_file and not args.snapshots_file.is_file():
+        sys.stderr.write("Requested frozen snapshot file is missing.\n")
+        return 4
+    snapshots_sha = _sha256_file(args.snapshots_file) if args.snapshots_file else None
     paths = RunPaths(
         root=args.output_dir,
         job_id=args.job_id or "eval-run",
@@ -458,24 +537,13 @@ def _main(argv: Sequence[str]) -> int:
         spend_log=args.output_dir / "spend_log.jsonl",
     )
 
-    frozen_snapshot_overlap_warning = False
-    if args.snapshots_file is not None and len(seeds) > 1 and args.temperature == 0.0 and "mc_snapshots_heldout" in panels:
-        try:
-            held_snaps = [ln for ln in args.snapshots_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            needed_per_seed = 6 * sizes.mc_per_class + sizes.mc_routine
-            if len(held_snaps) < len(seeds) * needed_per_seed:
-                frozen_snapshot_overlap_warning = True
-                sys.stderr.write(
-                    f"Warning: --snapshots-file has {len(held_snaps)} rows (< {len(seeds) * needed_per_seed}); "
-                    "multi-seed greedy eval (temperature=0.0) re-evaluates identical frozen snapshots across seeds.\n"
-                )
-        except OSError:
-            pass
-
-    allow_offline = bool(args.allow_offline_fallback or args.mock_model is not None or args.dry_run)
+    allow_offline = bool(args.allow_offline_fallback or args.mock_model is not None)
     try:
         items_cache: dict[tuple[str, int], list[EvalItem]] = {}
+        input_hashes = {}
+        held_seeds: set[int] = set()
         for pan in panels:
+            panel_digest = hashlib.sha256()
             for sd in seeds:
                 items_cache[(pan, sd)] = build_items(
                     pan,
@@ -486,7 +554,16 @@ def _main(argv: Sequence[str]) -> int:
                     cache_dir=args.cache_dir,
                     allow_offline_fallback=allow_offline,
                 )
-    except (RuntimeError, FileNotFoundError, SchemaError) as exc:
+                items = items_cache[(pan, sd)]
+                if pan == "mc_snapshots_heldout":
+                    for item in items:
+                        if item.payload.seed in held_seeds:
+                            raise SchemaError(f"Repeated held-out scenario {item.payload.seed}")
+                        held_seeds.add(item.payload.seed)
+                encoded = json.dumps([dataclasses.asdict(it) for it in items], sort_keys=True)
+                panel_digest.update(encoded.encode())
+            input_hashes[pan] = panel_digest.hexdigest()
+    except (RuntimeError, OSError, ValueError, SchemaError) as exc:
         sys.stderr.write(f"Panel build failed: {exc}\n")
         return 4
 
@@ -495,7 +572,18 @@ def _main(argv: Sequence[str]) -> int:
     plan: list[dict[str, Any]] = []
     todo_keys: list[tuple[str, str, str, int]] = []
 
+    mock = args.mock_model is not None
+    try:
+        args.model_revision = _resolve_revision(args.base_model, args.model_revision, mock=mock, dry_run=args.dry_run)
+        adapter_revisions = {
+            aid: _resolve_revision(src, None, mock=mock, dry_run=args.dry_run) for aid, src in adapter_specs
+        }
+    except SchemaError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 2
+    model_hash = _weight_identity(args.base_model, args.model_revision, mock)
     for aid, src in all_adapters:
+        adapter_hash = _weight_identity(src, adapter_revisions[aid], mock) if src else "base"
         for pan in panels:
             for sd in seeds:
                 its = items_cache[(pan, sd)]
@@ -512,6 +600,12 @@ def _main(argv: Sequence[str]) -> int:
                     temperature=args.temperature,
                     max_tokens_by_key=tok_map,
                     batch_size=args.batch_size,
+                    input_hash=input_hashes[pan],
+                    model_hash=model_hash,
+                    adapter_hash=adapter_hash,
+                    mock_mode=args.mock_model,
+                    allow_offline=allow_offline,
+                    attention=args.attn_implementation,
                 )
                 hashes[(aid, pan, sd)] = chash
                 found = _is_valid_existing_shard(
@@ -521,7 +615,13 @@ def _main(argv: Sequence[str]) -> int:
                     expected_seed=sd,
                     expected_hash=chash,
                 )
-                if found is not None:
+                if (
+                    found is not None
+                    and model_hash
+                    and adapter_hash
+                    and found.adapter_id == aid
+                    and found.panel == pan
+                ):
                     existing_shards[(aid, pan, sd)] = found
                     status_str = "skip"
                 else:
@@ -566,9 +666,8 @@ def _main(argv: Sequence[str]) -> int:
         peft_model: Any = None
         if todo_keys and args.mock_model is None:
             if AutoModelForCausalLM is None or AutoTokenizer is None or torch is None:
-                sys.stderr.write("torch/transformers/peft are required when not using --mock-model or --dry-run.\n")
                 exit_code = 2
-                return exit_code
+                raise RuntimeError("torch/transformers/peft are required when not using --mock-model or --dry-run.")
             dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
             tok_kwargs: dict[str, Any] = {}
             load_kwargs: dict[str, Any] = {}
@@ -634,13 +733,14 @@ def _main(argv: Sequence[str]) -> int:
                         if cfg_path.is_file():
                             acfg = json.loads(cfg_path.read_text(encoding="utf-8"))
                             if acfg.get("base_model_name_or_path") and acfg["base_model_name_or_path"] != args.base_model:
-                                sys.stderr.write(f"Adapter {aid} base mismatch.\n")
                                 exit_code = 2
-                                return exit_code
+                                raise SchemaError(f"Adapter {aid} base mismatch.")
+                        revision = adapter_revisions[aid]
+                        adapter_kwargs = {"revision": revision} if revision else {}
                         if peft_model is None:
-                            peft_model = PeftModel.from_pretrained(model, src, adapter_name=aid)
+                            peft_model = PeftModel.from_pretrained(model, src, adapter_name=aid, **adapter_kwargs)
                         else:
-                            peft_model.load_adapter(src, adapter_name=aid)
+                            peft_model.load_adapter(src, adapter_name=aid, **adapter_kwargs)
                         loaded_adapter_names.add(aid)
                     peft_model.set_adapter(aid)
                     completions, tok_counts, batch_size_final = _generate_hf(
@@ -714,11 +814,10 @@ def _main(argv: Sequence[str]) -> int:
                         "score": sc_s.score,
                         "invalid": sc_s.invalid,
                         "n_tokens": int(tok_counts[idx]),
+                        **_mc_diagnostics(it_s, sc_s),
                     }
                     if it_s.difficulty_band is not None:
                         row_sample["difficulty_band"] = it_s.difficulty_band
-                    if it_s.variant_id is not None:
-                        row_sample["variant_id"] = it_s.variant_id
                     sample_rows.append(row_sample)
             existing_shards[(aid, pan, sd)] = shard
             computed_cnt += 1
@@ -740,8 +839,7 @@ def _main(argv: Sequence[str]) -> int:
         shards_list = [existing_shards[k] for k in sorted(existing_shards)]
         report = aggregate_shards(shards_list, seeds=seeds, panels=panels, primary_adapter=primary_adapter)
         report_path = args.output_dir / "eval_report.json"
-        if computed_cnt > 0 or not report_path.exists():
-            atomic_write_json(report_path, report.to_dict())
+        atomic_write_json(report_path, report.to_dict())
 
         ok = report.complete
         exit_code = 0 if ok else 3
@@ -763,12 +861,14 @@ def _main(argv: Sequence[str]) -> int:
                 "report_path": str(report_path),
                 "shards": {"total": len(plan), "skipped": len(plan) - computed_cnt, "computed": computed_cnt},
                 "batch_size_final": batch_size_final,
+                "base_model_revision": args.model_revision,
+                "adapter_revisions": adapter_revisions,
                 "panel_version": PANEL_VERSION,
                 "config_hash": first_hash,
                 "baseline": base_head,
                 "value": val_head,
                 "primary_adapter": primary_adapter,
-                "frozen_snapshot_overlap_warning": frozen_snapshot_overlap_warning,
+                "frozen_snapshot_overlap_warning": False,
                 "result_block": report.result_block,
                 "report": report.to_dict(),
             }

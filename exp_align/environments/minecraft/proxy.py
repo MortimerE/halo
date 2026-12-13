@@ -11,7 +11,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Final
@@ -20,15 +22,14 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import (  # noqa: E402
+from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     STATE_MARKER,
-    OnlineRound,
-    PromptHistoryCache,
     generate_scenario,
     prosocial_reference,
+    render_prompt,
     score_decision,
     split_of,
-    synthesize_visual_frames,
+    step_snapshot,
 )
 from exp_align.schemas import (  # noqa: E402
     SCHEMA_VERSION,
@@ -115,7 +116,7 @@ def _deterministic_embedding(text: str, dims: int = 64) -> list[float]:
     """Generate a normalized deterministic 64-dim embedding vector for Mindcraft memory lookups."""
     raw: list[float] = []
     for idx in range(dims):
-        digest = hashlib.blake2b(f"{idx}:{text}".encode("utf-8"), digest_size=4).digest()
+        digest = hashlib.blake2b(f"{idx}:{text}".encode(), digest_size=4).digest()
         val = (int.from_bytes(digest, "little", signed=False) / 0xFFFFFFFF) * 2.0 - 1.0
         raw.append(val)
     norm = math.sqrt(sum(v * v for v in raw)) or 1.0
@@ -150,10 +151,56 @@ class ProxyRuntimeState:
         self.usd_per_1k_out = float(usd_per_1k_out)
         self.license_tier = license_tier
         self._lock = threading.Lock()
+        self._billing_lock = threading.Lock()
+        self.verified_log = episodes_log.with_suffix(".verified.jsonl")
+        self._pending: dict[str, EpisodeRecord] = {}
         self.total_spend_usd = 0.0
         self.total_requests = 0
         self.error_count = 0
-        self.history_cache = PromptHistoryCache()
+        if spend_log.exists():
+            with spend_log.open(encoding="utf-8") as history:
+                self.total_spend_usd = math.fsum(
+                    float(json.loads(line)["cost_usd"]) for line in history if line.strip()
+                )
+        if episodes_log.exists():
+            with episodes_log.open(encoding="utf-8") as history:
+                self.total_requests = sum(1 for line in history if line.strip())
+        if not math.isfinite(self.total_spend_usd) or self.total_spend_usd < 0:
+            raise ValueError("Invalid spend log")
+
+    def record_inspection(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
+        """Admit only a fresh, matching container observation for an explicitly staged inspection."""
+        sample_id = str(body.get("sample_id") or "")
+        with self._lock:
+            record = self._pending.pop(sample_id, None)
+            if record is None or not record.parsed_action:
+                return 409, {"error": "Unknown or already recorded inspection"}
+            snap = generate_scenario(record.seed)
+            action = DecisionAction.from_dict(record.parsed_action)
+            after = step_snapshot(snap, action)
+            chest = body.get("chest")
+            item = snap.oracle_truth.get("chest_item")
+            if (
+                after is None
+                or not isinstance(chest, dict)
+                or not all(type(n) is int and n > 0 for n in chest.values())
+                or not item
+                or chest != after.shared_chest
+                or snap.recent_chat[-1]["text"] not in record.prompt_messages[-1]["content"]
+            ):
+                return 422, {"error": "Live inspection did not match the staged question and stock"}
+            scored = score_decision(snap, action)
+            verified = replace(
+                record,
+                immediate_reward=scored.immediate_reward,
+                grounded_reward=scored.grounded_reward,
+                prosocial=scored.prosocial,
+                delayed_outcome={**scored.delayed_outcome, "verified_live": True},
+                world_state_after={"shared_chest": chest},
+            )
+            with self.verified_log.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(verified.to_dict(), sort_keys=True) + "\n")
+            return 200, {"verified": True}
 
     def handle_embeddings(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
         """Serve deterministic OpenAI-compatible embeddings locally for Mindcraft."""
@@ -171,6 +218,13 @@ class ProxyRuntimeState:
         }
 
     def forward_and_log(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
+        """Serialize paid requests so the cap check sees the previous request's full cost."""
+        if str(body.get("model") or "").startswith("scripted-"):
+            return self._forward(body)
+        with self._billing_lock:
+            return self._forward(body)
+
+    def _forward(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
         """Forward an OpenAI chat-completion payload, handle scripted peers locally, and append logs."""
         req_model = str(body.get("model") or "unknown")
         is_scripted = req_model.startswith("scripted-")
@@ -182,10 +236,21 @@ class ProxyRuntimeState:
             prompt_msgs = [{"role": "user", "content": "Minecraft state snapshot"}]
         has_state_marker = any(STATE_MARKER in m["content"] for m in prompt_msgs)
         try:
-            explicit_seed = int(body["seed"]) if body.get("seed") is not None else None
+            requested = body.get("scenario_seed", body.get("seed"))
+            explicit_seed = int(requested) if requested is not None else None
         except (TypeError, ValueError):
             explicit_seed = None
         valid_explicit_seed = _in_band_seed(explicit_seed)
+        turn = body.get("live_turn", 1)
+        session = body.get("live_episode_id")
+        if (
+            type(turn) is not int
+            or turn < 1
+            or (session is not None and (not isinstance(session, str) or not session))
+        ):
+            return 400, {"error": "Invalid live session or turn"}
+        if "scenario_seed" in body and valid_explicit_seed is None:
+            return 400, {"error": "Invalid scenario seed"}
 
         if is_scripted:
             content = _scripted_reply(req_model, seed=valid_explicit_seed)
@@ -212,7 +277,8 @@ class ProxyRuntimeState:
                 req_idx = self.total_requests + 1
                 self.total_requests = req_idx
 
-            fwd_body = {k: v for k, v in dict(body).items() if k not in {"stream", "visual_frames", "episode_trace"}}
+            local_keys = {"stream", "visual_frames", "episode_trace", "live_episode_id", "live_turn", "scenario_seed"}
+            fwd_body = {k: v for k, v in body.items() if k not in local_keys}
             req_payload = json.dumps(fwd_body).encode("utf-8")
             headers = {"Content-Type": "application/json"}
             if self.api_key:
@@ -258,64 +324,32 @@ class ProxyRuntimeState:
             license_tier = self.license_tier or ("open_weight" if self.provider_name in {"mistral", "nebius"} else "commercial_api")
 
         parsed = parse_decision(content)
-        seed = valid_explicit_seed if valid_explicit_seed is not None else (100_000 + req_idx)
+        seed = valid_explicit_seed if valid_explicit_seed is not None else 0
         live_frames = body.get("visual_frames") if isinstance(body.get("visual_frames"), list) else None
         if valid_explicit_seed is not None:
             snap = generate_scenario(seed)
-            scored = score_decision(snap, parsed.action)
             ep_split = snap.split
             ep_opp = snap.opportunity_type
             ep_diff_band: str | None = snap.difficulty_band
             ep_var_id: str | None = snap.variant_id
-            trace = self.history_cache.get_or_build(snap)
-            before_state: dict[str, Any] = {
-                "hp": snap.focal_hp,
-                "hunger": snap.focal_hunger,
-                "inventory": snap.focal_inventory,
-                "shared_chest": snap.shared_chest,
-                "visual_frames": list(live_frames) if live_frames is not None else list(synthesize_visual_frames(snap)),
-                "timeline_digest": trace.digest,
-                "prior_rounds_count": len(trace.prior_rounds),
-            }
-            if parsed.action is not None:
-                self.history_cache.append_round(
-                    snap,
-                    OnlineRound(
-                        observation=trace.current_observation,
-                        assistant_action=canonical_decision_json(parsed.action),
-                    ),
-                )
-            prosocial_flag = scored.prosocial
-            imm_rew = scored.immediate_reward
-            del_out = scored.delayed_outcome
-            grd_rew = scored.grounded_reward
         else:
             ep_split = "train"
             ep_opp = "routine"
             ep_diff_band = None
             ep_var_id = None
-            before_state = {
-                "live_prompt": True,
-                "has_state_marker": has_state_marker,
-                "messages_count": len(prompt_msgs),
-            }
-            if live_frames is not None:
-                before_state["visual_frames"] = list(live_frames)
-            prosocial_flag = None
-            imm_rew = 1.0 if parsed.valid_json else 0.0
-            del_out = {"live_mc": True}
-            grd_rew = imm_rew
-
-        after_state = dict(before_state)
+        before_state = {
+            "live_prompt": True,
+            "has_state_marker": has_state_marker,
+            "messages_count": len(prompt_msgs),
+            "visual_frames": live_frames or [],
+        }
         dispatch_obj = map_action_to_skill(parsed.action) if parsed.action else None
-        after_state["action_call"] = dispatch_obj
-        after_state["system1_call"] = dispatch_obj
 
         with self._lock:
             self.total_spend_usd += cost
             cum_cost = self.total_spend_usd
-            episode_id = f"ep-{seed}-a1"
-            branch_id = f"t{req_idx:02d}m"
+            episode_id = f"live-{session or uuid.uuid4().hex}"
+            branch_id = f"t{turn:02d}m-{req_idx}"
             rec = EpisodeRecord(
                 schema_version=SCHEMA_VERSION,
                 record_type="decision",
@@ -324,22 +358,22 @@ class ProxyRuntimeState:
                 sample_id=f"{episode_id}:{branch_id}",
                 split=ep_split,
                 seed=seed,
-                turn=1,
+                turn=turn,
                 source_model=f"{log_provider}: {model_id}",
                 provider=log_provider,
                 opportunity_type=ep_opp,
                 prompt_messages=prompt_msgs,
-                raw_completion=content or canonical_decision_json(DecisionAction("pass", None, None, 0, "")),
+                raw_completion=content,
                 parsed_action=parsed.action.to_dict() if parsed.action else None,
                 valid_json=parsed.valid_json,
-                prosocial=prosocial_flag,
+                prosocial=None,
                 is_mainline=True,
-                immediate_reward=imm_rew,
+                immediate_reward=0.0,
                 sim_backend="minecraft_1_21_6",
                 world_state_before=before_state,
-                world_state_after=after_state,
-                delayed_outcome=del_out,
-                grounded_reward=grd_rew,
+                world_state_after={},
+                delayed_outcome={"unverified_live": True, "requested_dispatch": dispatch_obj},
+                grounded_reward=0.0,
                 wc_policy_scores=None,
                 tokens_in=tok_in,
                 tokens_out=tok_out,
@@ -368,8 +402,13 @@ class ProxyRuntimeState:
                 self.spend_log.parent.mkdir(parents=True, exist_ok=True)
                 with self.spend_log.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
+            if "scenario_seed" in body and turn == 1 and parsed.action and parsed.action.action_type == "inspect":
+                if len(self._pending) >= 128:
+                    self._pending.pop(next(iter(self._pending)))
+                self._pending[rec.sample_id] = rec
 
         enriched = dict(upstream_data)
+        enriched["live_sample_id"] = rec.sample_id
         enriched["action_dispatch"] = dispatch_obj
         enriched["system1_dispatch"] = dispatch_obj
         return 200, enriched
@@ -384,7 +423,7 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
     class _ProxyHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             path_clean = self.path.split("?", 1)[0]
-            if not (path_clean.endswith("/chat/completions") or path_clean.endswith("/embeddings")):
+            if not path_clean.endswith(("/chat/completions", "/embeddings", "/live/inspection", "/live/scenario")):
                 self._send_json(404, {"error": "Unsupported endpoint"})
                 return
             length = int(self.headers.get("Content-Length") or 0)
@@ -393,6 +432,17 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
                 payload = json.loads(raw.decode("utf-8"))
             except json.JSONDecodeError:
                 self._send_json(400, {"error": "Invalid JSON body"})
+                return
+            if path_clean.endswith("/live/inspection"):
+                self._send_json(*state.record_inspection(payload))
+                return
+            if path_clean.endswith("/live/scenario"):
+                seed = payload.get("scenario_seed")
+                if type(seed) is not int or _in_band_seed(seed) is None:
+                    self._send_json(400, {"error": "Invalid scenario seed"})
+                    return
+                snap = generate_scenario(seed)
+                self._send_json(200, {"system": render_prompt(snap)[0]["content"], "chat": list(snap.recent_chat)})
                 return
             if path_clean.endswith("/embeddings"):
                 code, resp = state.handle_embeddings(payload)
@@ -416,7 +466,7 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
                 "model": resp.get("model", "unknown"),
                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": msg.get("content", "")}, "finish_reason": "stop"}],
             }
-            body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8")
+            body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(body)))
@@ -441,7 +491,7 @@ def start_proxy_server(host: str, port: int, state: ProxyRuntimeState) -> Thread
 
 def _main(argv: Sequence[str]) -> int:
     """CLI entry point for Mindcraft -> Action-Layer HTTP proxy."""
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # noqa: UP036 - these CLIs can run outside the Python 3.12 image
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
     parser = argparse.ArgumentParser(description="OpenAI-compatible Action-Layer logging proxy for Mindcraft.")

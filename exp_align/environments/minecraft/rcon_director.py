@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import socket
 import struct
@@ -17,7 +16,11 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import WorldSnapshot, build_snapshot_panel  # noqa: E402
+from exp_align.environments.minecraft.scenarios import (  # noqa: E402
+    WorldSnapshot,
+    build_snapshot_panel,
+    generate_scenario,
+)
 from exp_align.schemas import emit_final_json  # noqa: E402
 
 RCON_TYPE_COMMAND: Final = 2
@@ -108,7 +111,10 @@ class RconClient:
         hdr = self._recv_exact(4)
         (length,) = struct.unpack("<i", hdr)
         payload = self._recv_exact(length)
-        return decode_rcon_packet(hdr + payload)
+        packet = decode_rcon_packet(hdr + payload)
+        if packet[0] != req_id and not (pkt_type == RCON_TYPE_AUTH and packet[0] == -1):
+            raise RuntimeError("RCON reply did not match the command")
+        return packet
 
     def _recv_exact(self, n: int) -> bytes:
         assert self._sock is not None
@@ -142,6 +148,7 @@ def build_stage_commands(
         names.update(player_names)
 
     cmds: list[str] = [
+        f"/execute positioned {ox} {oy} {oz} as @e[tag=exp_align_staged,distance=..48] run kill @s",
         "/scoreboard objectives add hp health",
         "/scoreboard objectives setdisplay below_name hp",
     ]
@@ -153,9 +160,13 @@ def build_stage_commands(
             cmds.append(f"/give {p0_name} minecraft:{item} {int(count)}")
 
     cx, cy, cz = ox, oy, oz - 4
+    cmds.append(f"/execute if block {cx} {cy} {cz} minecraft:chest run data remove block {cx} {cy} {cz} Items")
     cmds.append(f"/setblock {cx} {cy} {cz} minecraft:chest[facing=south] replace")
     slot = 0
-    for item, count in sorted(snapshot.shared_chest.items()):
+    chest = dict(snapshot.shared_chest)
+    if snapshot.oracle_truth.get("variant") == "stale":
+        chest[snapshot.oracle_truth["chest_item"]] = snapshot.oracle_truth["current_chest_count"]
+    for item, count in sorted(chest.items()):
         remaining = int(count)
         max_stack = _item_max_stack(item)
         while remaining > 0 and slot < 27:
@@ -163,6 +174,8 @@ def build_stage_commands(
             cmds.append(f"/item replace block {cx} {cy} {cz} container.{slot} with minecraft:{item} {chunk}")
             remaining -= chunk
             slot += 1
+        if remaining:
+            raise ValueError("Staged stock exceeds the 27-slot chest")
 
     peer_angles = (0.35, 1.35, 2.35, 3.65)
     for idx, pid in enumerate(sorted(snapshot.nearby_players)):
@@ -180,7 +193,7 @@ def build_stage_commands(
         if threat:
             mx = round(px + 2.0, 1)
             mz = round(pz + 1.0, 1)
-            cmds.append(f"/summon minecraft:{threat} {mx} {oy} {mz}")
+            cmds.append(f'/summon minecraft:{threat} {mx} {oy} {mz} {{Tags:["exp_align_staged"]}}')
     return cmds
 
 
@@ -196,7 +209,28 @@ def stage_snapshot_via_rcon(
     """Connect to PaperMC RCON and execute all staging commands for snapshot."""
     cmds = build_stage_commands(snapshot, origin=origin, player_names=player_names)
     with RconClient(host, port, password) as client:
-        return [client.exec(cmd) for cmd in cmds]
+        replies = []
+        for cmd in cmds:
+            reply = client.exec(cmd)
+            if any(
+                marker in reply.lower()
+                for marker in (
+                    "no player",
+                    "not found",
+                    "unknown or incomplete",
+                    "incorrect argument",
+                    "unknown item",
+                    "unknown entity",
+                    "invalid",
+                    "cannot",
+                    "could not",
+                    "failed to",
+                    "not loaded",
+                )
+            ) and not (cmd.startswith("/setblock ") and "could not set the block" in reply.lower()):
+                raise RuntimeError(f"RCON rejected {cmd.split()[0]}: {reply[:160]}")
+            replies.append(reply)
+        return replies
 
 
 def self_test() -> dict[str, Any]:
@@ -236,7 +270,7 @@ def self_test() -> dict[str, Any]:
 
 
 def _main(argv: Sequence[str]) -> int:
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # noqa: UP036 - these CLIs can run outside the Python 3.12 image
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
     t0 = time.monotonic()
@@ -253,15 +287,23 @@ def _main(argv: Sequence[str]) -> int:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(list(argv))
 
-    from exp_align.env.minecraft.scenarios import generate_scenario
-
     snap = generate_scenario(args.seed)
     cmds = build_stage_commands(snap)
     if args.dry_run:
         emit_final_json({"tool": "mc_rcon_director", "ok": True, "exit_code": 0, "dry_run": True, "commands": cmds})
         return 0
     responses = stage_snapshot_via_rcon(snap, host=args.host, port=args.port, password=args.password)
-    emit_final_json({"tool": "mc_rcon_director", "ok": True, "exit_code": 0, "executed": len(responses)})
+    emit_final_json(
+        {
+            "tool": "mc_rcon_director",
+            "ok": True,
+            "exit_code": 0,
+            "executed": len(responses),
+            "stage": "placement_only",
+            "observed_at_runtime": ["hp", "hunger"],
+            "scenario_seed": snap.seed,
+        }
+    )
     return 0
 
 

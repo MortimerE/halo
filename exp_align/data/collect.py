@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -28,10 +28,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import (  # noqa: E402
+from exp_align.data.eligibility import analyze_yield, is_scripted_source, is_verified_record  # noqa: E402
+from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     AsyncTimelinePipeline,
-    OnlineEpisodeTrace,
-    OnlineRound,
     PromptHistoryCache,
     generate_scenario,
     mix,
@@ -43,11 +42,13 @@ from exp_align.env.minecraft.scenarios import (  # noqa: E402
     step_snapshot,
     tag_opportunity,
 )
+from exp_align.infra._yaml_utils import load_yaml_dict  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
     OPPORTUNITY_TYPES,
     PHASE_BUDGET_SEC,
     PROVIDER_BUDGET_DEFAULTS_USD,
     SCHEMA_VERSION,
+    DecisionAction,
     EpisodeRecord,
     HeartbeatWriter,
     Msg,
@@ -60,9 +61,12 @@ from exp_align.schemas import (  # noqa: E402
 )
 
 ALLOWED_PROVIDERS: Final = ("mistral", "nebius", "openrouter")
+MINING_PROMPT_VERSION: Final = "mining-v3"
+ZERO_YIELD_WINDOW: Final = 25  # Consecutive model-sampled episodes without a usable training target.
 HARD_LIMIT_STATUS: Final[dict[str, tuple[int, ...]]] = {
     "mistral": (402,),
     "nebius": (),
+    "modal": (),
     "openrouter": (402, 403),
 }
 _REQUIRED_PROVIDER_KEYS: Final = frozenset(
@@ -82,6 +86,7 @@ class ProviderSpec:
     usd_per_mtok_in: float
     usd_per_mtok_out: float
     license_tier: str
+    strict_identity: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +166,7 @@ def load_provider_specs(
             raise SchemaError(f"Provider {pname!r} must have exact keys {sorted(_REQUIRED_PROVIDER_KEYS)}")
         p_in = float(entry["usd_per_mtok_in"])
         p_out = float(entry["usd_per_mtok_out"])
-        if p_in <= 0.0 or p_out <= 0.0:
+        if not all(math.isfinite(p) and p > 0 for p in (p_in, p_out)):
             raise SchemaError(f"Provider {pname!r} prices must be > 0")
         models = entry["models"]
         if not isinstance(models, list) or not models or not all(isinstance(m, str) and m for m in models):
@@ -302,6 +307,7 @@ class ProviderPool:
         self.reserved_usd = 0.0
         self.tokens_in = 0
         self.tokens_out = 0
+        self.prior_tokens = sum((initial_tokens_by_provider or {}).values())
         self.reserved_tokens = 0
         self.calls = 0
         self.calls_failed = 0
@@ -345,7 +351,7 @@ class ProviderPool:
         if self.spent_usd + self.reserved_usd + worst_cost > self.max_spend_usd + 1e-12:
             self.stop_reason = "spend_cap"
             return "spend_cap"
-        if self.tokens_in + self.tokens_out + self.reserved_tokens + worst_tok > self.max_tokens:
+        if self.prior_tokens + self.tokens_in + self.tokens_out + self.reserved_tokens + worst_tok > self.max_tokens:
             self.stop_reason = "token_cap"
             return "token_cap"
         self.reserved_usd += worst_cost
@@ -375,6 +381,9 @@ class ProviderPool:
 
     def _reserve(self, messages: Sequence[Msg]) -> tuple[ProviderSpec | None, float, int, str | None]:
         est_in = self._est_tokens(messages)
+        if self._specs[0].strict_identity:
+            # Reserve a conservative byte bound including chat framing before a paid call.
+            est_in = 32 + sum(len(m["content"].encode()) + 32 for m in messages)
         worst_tok = est_in + self.max_output_tokens
         with self._lock:
             if self.stop_reason is not None:
@@ -444,7 +453,14 @@ class ProviderPool:
         self._executor.shutdown(wait=True)
 
 
-async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: int) -> CallResult:
+async def call_model(
+    client: ProviderPool,
+    messages: list[Msg],
+    *,
+    branch_seed: int,
+    mining: bool = False,
+    on_dispatch: Callable[[], None] | None = None,
+) -> CallResult:
     """Execute one resilient OpenAI-compatible inference call respecting budget and failover."""
     async with client._sem:
         spec, res_cost, res_tok, stop = client._reserve(messages)
@@ -462,6 +478,8 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                 retries=0,
             )
 
+        if on_dispatch is not None:
+            on_dispatch()
         rng = random.Random(branch_seed)
         retries = 0
         current_spec = spec
@@ -485,6 +503,9 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                 )
                 last_status = status
             except Exception as exc:  # noqa: BLE001
+                if current_spec.strict_identity:
+                    client.stop_reason = "fatal"
+                    raise SchemaError("Unconfirmed request. Check provider usage before resuming.") from exc
                 last_err = str(exc)
                 status = None
                 raw_body = ""
@@ -562,6 +583,7 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
 
             if status == 200:
                 reasoning_txt = ""
+                identity_ok = False
                 try:
                     data = json.loads(raw_body)
                     msg_obj = (data.get("choices") or [{}])[0].get("message") or {}
@@ -570,12 +592,24 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                     usage = data.get("usage") or {}
                     tok_in = int(usage.get("prompt_tokens") or client._est_tokens(messages))
                     tok_out = int(usage.get("completion_tokens") or max(1, len(content.split())))
-                except (ValueError, KeyError, IndexError, TypeError):
+                    identity_ok = (
+                        data.get("model") == model_id
+                        and usage.get("prompt_tokens") == tok_in > 0
+                        and usage.get("completion_tokens") == tok_out > 0
+                    )
+                except (ValueError, KeyError, IndexError, TypeError, AttributeError):
                     content = ""
                     tok_in = client._est_tokens(messages)
                     tok_out = client.max_output_tokens
+                if current_spec.strict_identity and not identity_ok:
+                    # A billed substitution or missing usage must never become a sample.
+                    client.stop_reason = "identity_or_usage_mismatch"
+                    tok_in = max(tok_in, current_res_tok - client.max_output_tokens)
+                    tok_out = max(tok_out, client.max_output_tokens)
+                    content = ""
+                    reasoning_txt = ""
                 actual_cost = (tok_in / 1e6) * current_spec.usd_per_mtok_in + (tok_out / 1e6) * current_spec.usd_per_mtok_out
-                if not content.strip() and reasoning_txt.strip():
+                if not current_spec.strict_identity and not content.strip() and reasoning_txt.strip():
                     parsed_r = parse_decision(reasoning_txt)
                     if parsed_r.valid_json and parsed_r.action is not None:
                         content = canonical_decision_json(parsed_r.action)
@@ -611,7 +645,7 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
                         retries=retries,
                         license_tier=current_spec.license_tier,
                     )
-                valid = parse_decision(content).valid_json
+                valid = parse_decision(content, mining=mining).valid_json
                 client._release_and_record(
                     provider_name=current_spec.name,
                     res_cost=current_res_cost,
@@ -684,44 +718,71 @@ async def call_model(client: ProviderPool, messages: list[Msg], *, branch_seed: 
             )
 
 
-def _index_existing_raw(raw_path: Path) -> tuple[set[str], set[tuple[str, str]], int]:
-    """Scan existing raw_episodes.jsonl, trim trailing torn line, return completed episodes and counts."""
-    if not raw_path.exists():
-        return set(), set(), 0
-    raw_bytes = raw_path.read_bytes()
-    if not raw_bytes:
-        return set(), set(), 0
-    lines = raw_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+def _index_existing_raw(
+    raw_path: Path, on_record: Callable[[EpisodeRecord], None] | None = None
+) -> tuple[set[str], set[tuple[str, str]], int]:
+    """Stream durable rows. Repair only a final incomplete write, never a schema error."""
     completed: set[str] = set()
     seen_pairs: set[tuple[str, str]] = set()
+    if not raw_path.exists():
+        return completed, seen_pairs, 0
     torn = 0
-    valid_bytes = 0
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            valid_bytes += len(line.encode("utf-8"))
-            continue
-        try:
-            obj = json.loads(stripped)
+    with raw_path.open("r+b") as handle:
+        while line := handle.readline():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                if line.endswith(b"\n"):
+                    raise
+                handle.truncate(handle.tell() - len(line))
+                torn = 1
+                break
             rec = EpisodeRecord.from_dict(obj)
-            seen_pairs.add((rec.episode_id, rec.branch_id))
+            pair = (rec.episode_id, rec.branch_id)
+            if (
+                pair in seen_pairs
+                or rec.episode_id in completed
+                or (rec.record_type == "end") != (rec.branch_id == "END")
+            ):
+                raise SchemaError(f"Duplicate or out-of-order mining record {rec.sample_id}")
+            if on_record:
+                on_record(rec)
+            seen_pairs.add(pair)
             if rec.record_type == "end":
                 completed.add(rec.episode_id)
-            valid_bytes += len(line.encode("utf-8"))
-        except (ValueError, SchemaError):
-            if idx == len(lines) - 1:
-                torn += 1
-                break
-            raise
-    if torn > 0 or not raw_bytes.endswith(b"\n"):
-        with raw_path.open("r+b") as handle:
-            handle.truncate(valid_bytes)
-            if valid_bytes > 0 and not raw_bytes[:valid_bytes].endswith(b"\n"):
-                handle.seek(0, os.SEEK_END)
+            if not line.endswith(b"\n"):
                 handle.write(b"\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+                break
+        handle.flush()
+        os.fsync(handle.fileno())
     return completed, seen_pairs, torn
+
+
+def _from_record(rec: EpisodeRecord) -> CallResult:
+    """A paid reply remains a reply even when the action itself was invalid."""
+    return CallResult(
+        ok=True,
+        status=200,
+        text=rec.raw_completion,
+        tokens_in=rec.tokens_in,
+        tokens_out=rec.tokens_out,
+        cost_usd=rec.cost_usd,
+        provider=rec.provider,
+        model=rec.source_model.partition(":")[2].strip(),
+        error=None if rec.valid_json else "invalid_json",
+        retries=0,
+        license_tier=rec.license_tier,
+    )
+
+
+def _has_targets(counts: Mapping[str, int], prefix: str) -> bool:
+    return any(counts[prefix + key] for key in ("sft_ready_nodes", "self_distill_ready_nodes", "grpo_ready_groups"))
+
+
+def _prompt_hash(messages: Sequence[Msg]) -> str:
+    return hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
 
 
 async def run_mine_async(
@@ -752,14 +813,53 @@ async def run_mine_async(
     retry_base_sec: float = 2.0,
     unroll_followups: bool = False,
     timeline_cache_dir: Path | None = None,
+    episode_seeds: Sequence[int] | None = None,
+    model_revision: str | None = None,
 ) -> dict[str, Any]:
     """Run async counterfactual mining loop with atomic append, resume, and tripwires."""
+    if not all(math.isfinite(n) and n > 0 for n in (max_spend_usd, max_tokens, episodes, branches, flush_every)):
+        raise SchemaError("Budgets, episodes, branches and flush interval must be positive and finite")
+    if not 0 <= routine_sample_rate <= 1:
+        raise SchemaError("routine_sample_rate must be in [0, 1]")
+    # Matched experiments use an explicit, single-model cohort with equal branching
+    # on routine and social decisions. The ordinary collector retains its sampling policy.
+    cohort = episode_seeds is not None
+    seeds = tuple(episode_seeds) if cohort else range(seed_start, seed_start + episodes)
+    if cohort:
+        if (
+            len(seeds) != episodes or len(set(seeds)) != episodes or seeds[0] != seed_start
+            or {split_of(s) for s in seeds} not in ({"train"}, {"dev"})
+            or len(specs) != 1 or len(specs[0].models) != 1 or scripted_anchors or unroll_followups
+            or mode != "snapshot-branch" or branches != 6
+        ):
+            raise SchemaError("Expected a unique train or dev cohort, six branches and one fixed model")
+        specs = [dataclasses.replace(specs[0], strict_identity=True)]
+        max_retries = 0
+        contract = {
+            "prompt_version": MINING_PROMPT_VERSION,
+            "provider": specs[0].name, "model": specs[0].models[0], "seeds": list(seeds),
+            "revision": model_revision, "license": specs[0].license_tier,
+            "prices": [specs[0].usd_per_mtok_in, specs[0].usd_per_mtok_out],
+            "temperature": temperature, "max_output_tokens": max_output_tokens, "branches": branches,
+        }
+        contract_path = out_dir / "cohort.json"
+        if contract_path.exists():
+            if json.loads(contract_path.read_text()) != contract:
+                raise SchemaError("Different mining cohort. Use a separate output directory.")
+        else:
+            if out_dir.exists() and any(out_dir.iterdir()):
+                raise SchemaError("Cannot adopt an existing directory without a mining cohort")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(contract_path, contract)
+    elif (out_dir / "cohort.json").exists():
+        raise SchemaError("Resume an explicit cohort through its original mining launcher")
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_path = out_dir / "raw_episodes.jsonl"
     spend_path = out_dir / "spend_log.jsonl"
     hb_path = heartbeat_path or (out_dir / "hb" / job_id / "heartbeat.json")
 
     initial_spend = 0.0
+    prior_in = prior_out = 0
     initial_spend_by_prov: dict[str, float] = {}
     initial_tokens_by_prov: dict[str, int] = {}
     if spend_path.exists():
@@ -768,19 +868,185 @@ async def run_mine_async(
                 try:
                     row = json.loads(ln)
                     cost_val = float(row["cost_usd"])
+                    tok_in, tok_out = int(row["tokens_in"]), int(row["tokens_out"])
+                    if not math.isfinite(cost_val) or min(cost_val, tok_in, tok_out) < 0:
+                        raise SchemaError("Invalid spend or token count")
+                    prior_in += tok_in
+                    prior_out += tok_out
                     initial_spend += cost_val
                     pname = str(row.get("provider") or "").strip()
-                    if pname:
-                        initial_spend_by_prov[pname] = initial_spend_by_prov.get(pname, 0.0) + cost_val
-                        initial_tokens_by_prov[pname] = (
-                            initial_tokens_by_prov.get(pname, 0)
-                            + int(row.get("tokens_in") or 0)
-                            + int(row.get("tokens_out") or 0)
-                        )
-                except (ValueError, KeyError, TypeError):
-                    pass
+                    if not pname:
+                        raise SchemaError("Missing provider")
+                    initial_spend_by_prov[pname] = initial_spend_by_prov.get(pname, 0.0) + cost_val
+                    initial_tokens_by_prov[pname] = initial_tokens_by_prov.get(pname, 0) + tok_in + tok_out
+                except (ValueError, KeyError, TypeError) as exc:
+                    raise SchemaError("Cannot restore budgets from incomplete spend log") from exc
 
-    completed_eps, seen_pairs, torn_lines = _index_existing_raw(raw_path)
+    # Retain full rows only for episodes without END. Count complete episodes on resume
+    # so that a no-op restart has exactly the same yield verdict as the original run.
+    partial: dict[str, dict[str, EpisodeRecord]] = {}
+    journals: dict[str, dict[int, dict[str, Any]]] = {}
+    yield_counts = Counter(analyze_yield([]))
+    train_run = split_of(seed_start) == "train"
+    yield_prefix = "train_" if train_run else ""
+    unproductive = 0
+    paid_tokens: Counter[str] = Counter()
+    paid_cost: Counter[str] = Counter()
+
+    def _count_yield(rows: Sequence[EpisodeRecord]) -> None:
+        nonlocal unproductive
+        counts = analyze_yield(rows)
+        yield_counts.update(counts)
+        if counts[yield_prefix + "model_responses"]:
+            unproductive = 0 if _has_targets(counts, yield_prefix) else unproductive + 1
+
+    def _account(reply: CallResult) -> None:
+        if cohort and (reply.provider != specs[0].name or reply.model != specs[0].models[0]):
+            raise SchemaError("Recorded response does not match the pinned provider and model")
+        if not reply.ok or reply.provider not in HARD_LIMIT_STATUS or min(reply.tokens_in, reply.tokens_out) < 0:
+            raise SchemaError("Invalid recorded provider response")
+        if not math.isfinite(reply.cost_usd) or reply.cost_usd < 0:
+            raise SchemaError("Invalid recorded provider cost")
+        paid_tokens[reply.provider] += reply.tokens_in + reply.tokens_out
+        paid_cost[reply.provider] += reply.cost_usd
+
+    def _validate_rows(ep_id: str, rows: dict[str, EpisodeRecord], *, complete: bool) -> None:
+        seed = int(ep_id.split("-")[1])
+        snap = generate_scenario(seed)
+        pending = journals.get(ep_id, {})
+        remaining = set(pending)
+        expected = set()
+        for _ in range(2):
+            turn = snap.turn
+            opportunity = cohort or tag_opportunity(snap) in OPPORTUNITY_TYPES
+            if opportunity:
+                bids = [f"t{turn:02d}b{k}" for k in range(branches)]
+                if scripted_anchors:
+                    bids.extend((f"t{turn:02d}bP", f"t{turn:02d}bS"))
+            else:
+                sampled = random.Random(mix(seed, 78, turn)).random() < routine_sample_rate
+                bids = [f"t{turn:02d}m"] if sampled else []
+            expected.update(bids)
+            prompt = render_prompt(snap, mining=cohort)
+            if turn in pending:
+                remaining.remove(turn)
+                receipt = pending[turn]
+                if receipt["prompt_sha"] != _prompt_hash(prompt) or receipt["branches"] != (
+                    branches if opportunity else len(bids)
+                ):
+                    raise SchemaError(f"Pending prompt or branch count changed for {ep_id} at turn {turn}")
+            main = None
+            for bid in bids:
+                rec = rows.get(bid)
+                if rec is None:
+                    continue
+                control = bid.endswith(("bP", "bS"))
+                if (
+                    rec.turn != turn
+                    or rec.prompt_messages != prompt
+                    or rec.variant_id != snap.variant_id
+                    or rec.opportunity_type != tag_opportunity(snap)
+                    or rec.sim_backend != "snapshot_replay"
+                    or control != (rec.provider == "scripted")
+                    or control != (rec.license_tier == "scripted")
+                    or control != is_scripted_source(rec.source_model)
+                ):
+                    raise SchemaError(f"Stored decision conflicts with current mining inputs: {rec.sample_id}")
+                if cohort or (rec.is_mainline and opportunity):
+                    parsed = parse_decision(rec.raw_completion, mining=cohort)
+                    selected = parsed.action
+                    if cohort and (
+                        rec.valid_json != parsed.valid_json
+                        or rec.parsed_action != (selected.to_dict() if selected else None)
+                    ):
+                        raise SchemaError(f"Stored action conflicts with mining parser: {rec.sample_id}")
+                    if rec.is_mainline and opportunity:
+                        if control or main is not None or not score_decision(snap, selected).valid:
+                            raise SchemaError(f"Invalid restored mainline for {ep_id}")
+                        main = selected
+            if main is None and remaining and unroll_followups and opportunity:
+                # Follow-up work may have been journaled before the first raw append.
+                # Reconstruct its parent from the same paid replies and deterministic draw.
+                replies = pending.get(turn, {}).get("results", {})
+                valid_actions = []
+                for k, bid in enumerate(bids[:branches]):
+                    if bid in rows:
+                        content = rows[bid].raw_completion
+                    elif str(k) in replies:
+                        content = replies[str(k)]["text"]
+                    else:
+                        raise SchemaError(f"Pending follow-up without a full parent turn for {ep_id}")
+                    action = parse_decision(content, mining=cohort).action
+                    if score_decision(snap, action).valid:
+                        valid_actions.append(action)
+                if valid_actions:
+                    main = random.Random(mix(seed, 77, turn)).choice(valid_actions)
+            if not unroll_followups or main is None:
+                break
+            followup = step_snapshot(snap, main)
+            if followup is None:
+                break
+            snap = followup
+        if remaining:
+            raise SchemaError(f"Pending turn does not match the current episode for {ep_id}")
+        if rows.keys() - expected or (complete and expected - rows.keys()):
+            raise SchemaError(f"Branch or follow-up mismatch for {ep_id}. Check mining settings and output directory.")
+
+    def _restore(rec: EpisodeRecord) -> None:
+        ep_id = rec.episode_id
+        if cohort and rec.seed not in seeds:
+            raise SchemaError("Unexpected seed in stored cohort")
+        if ep_id != f"ep-{rec.seed}-a0" or rec.split != split_of(rec.seed):
+            raise SchemaError(f"Unexpected episode identity {rec.sample_id}")
+        if rec.record_type == "decision":
+            if rec.provider != "scripted":
+                _account(_from_record(rec))
+            partial.setdefault(ep_id, {})[rec.branch_id] = rec
+        else:
+            rows = partial.pop(ep_id, {})
+            if rec.seed in seeds:
+                _validate_rows(ep_id, rows, complete=True)
+                _count_yield(list(rows.values()))
+
+    completed_eps, seen_pairs, torn_lines = _index_existing_raw(raw_path, _restore)
+    for path in (out_dir / "pending").glob("*.json"):
+        ep_id, _, turn = path.stem.rpartition("-t")
+        if ep_id in completed_eps:
+            continue
+        pending = json.loads(path.read_text(encoding="utf-8"))
+        # The pinned GPU worker generates in process. There is no outstanding
+        # hosted request to rebill once the previous Modal worker has stopped.
+        if pending.get("in_flight") and not (cohort and specs[0].name == "modal"):
+            raise SchemaError(
+                f"{path.name} has unconfirmed requests for branches {pending['in_flight']}. "
+                "Reconcile provider usage and recover receipts before resuming."
+            )
+        journals.setdefault(ep_id, {})[int(turn)] = pending
+        count = pending["branches"]
+        if count not in (1, branches):
+            raise SchemaError(f"Branch count changed for {path.name}")
+        for key, value in pending["results"].items():
+            if not key.isdigit() or not 0 <= int(key) < count:
+                raise SchemaError(f"Invalid pending branch in {path.name}")
+            reply = CallResult(**value)
+            prefix = f"t{int(turn):02d}"
+            rows = partial.get(ep_id, {})
+            rec = rows.get(f"{prefix}b{key}")
+            if count == 1 and rec is None:
+                rec = rows.get(f"{prefix}m")
+            if rec is None:
+                _account(reply)
+            elif dataclasses.replace(reply, retries=0) != _from_record(rec):
+                raise SchemaError(f"Conflicting pending and raw reply for {rec.sample_id}")
+    for ep_id in partial.keys() | journals.keys():
+        _validate_rows(ep_id, partial.get(ep_id, {}), complete=False)
+    for provider, tokens in paid_tokens.items():
+        if (
+            provider not in initial_tokens_by_prov
+            or tokens > initial_tokens_by_prov[provider]
+            or paid_cost[provider] > initial_spend_by_prov[provider] + 1e-8
+        ):
+            raise SchemaError(f"Missing or incomplete spend log for {provider}. Reconcile before resuming.")
     pool = ProviderPool(
         specs,
         max_spend_usd=max_spend_usd,
@@ -844,18 +1110,19 @@ async def run_mine_async(
                 job_id=job_id,
                 provider=pname,
                 model=model_name,
-                kind="api",
+                kind="gpu" if pname == "modal" else "api",
                 tokens_in=d_in,
                 tokens_out=d_out,
                 cost_usd=d_cost,
                 cum_cost_usd=cum_cost,
-                estimated=False,
+                estimated=pname == "modal" or cohort,
             )
             lines_to_write.append(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
         if lines_to_write:
             with spend_path.open("a", encoding="utf-8") as handle:
                 handle.write("".join(lines_to_write))
                 handle.flush()
+                os.fsync(handle.fileno())
 
     def _update_hb() -> None:
         r_err = pool.current_error_rate()
@@ -865,34 +1132,101 @@ async def run_mine_async(
         )
         hb.touch()
 
+    async def _get_replies(
+        snap: Any,
+        ep_id: str,
+        messages: list[Msg],
+        bids: list[str],
+    ) -> list[CallResult]:
+        """Merge durable raw and pending replies before dispatch, then journal each new result."""
+        nonlocal unproductive
+        path = out_dir / "pending" / f"{ep_id}-t{snap.turn}.json"
+        prompt_sha = _prompt_hash(messages)
+        rows = partial.get(ep_id, {})
+        saved = {k: _from_record(rows[bid]) for k, bid in enumerate(bids) if bid in rows}
+        pending = journals.get(ep_id, {}).get(snap.turn)
+        if pending:
+            saved.update({int(k): CallResult(**v) for k, v in pending["results"].items()})
+
+        in_flight: set[int] = set()
+
+        def _checkpoint() -> None:
+            try:
+                atomic_write_json(
+                    path,
+                    {
+                        "prompt_sha": prompt_sha,
+                        "branches": len(bids),
+                        "in_flight": sorted(in_flight),
+                        "results": {str(i): dataclasses.asdict(r) for i, r in saved.items()},
+                    },
+                )
+            except OSError:
+                pool.stop_reason = "fatal"
+                raise
+
+        async def _fetch(k: int) -> None:
+            def _mark_dispatch() -> None:
+                in_flight.add(k)
+                _checkpoint()
+
+            reply = await call_model(
+                pool, messages, branch_seed=mix(snap.seed, snap.turn, k), mining=cohort, on_dispatch=_mark_dispatch
+            )
+            if k not in in_flight:
+                return  # Admission refused. No provider request was issued.
+            # Journal each reply immediately, including paid invalid actions.
+            _flush_spend_records()
+            if reply.ok:
+                saved[k] = reply
+            in_flight.remove(k)
+            _checkpoint()
+
+        await asyncio.gather(*(_fetch(k) for k in range(len(bids)) if k not in saved))
+        if len(saved) < len(bids):
+            # A paid but incomplete turn contributes no training record. One
+            # missing response per six branches can evade the JSON tripwire.
+            if not train_run or snap.split == "train":
+                unproductive += 1
+            return []
+        return [saved[k] for k in range(len(bids))]
+
     async def _mine_opportunity_turn(
         cur_snap: Any,
         ep_id: str,
         tag: str,
         backend: str,
         ep_lines: list[EpisodeRecord],
-        *,
-        trace: OnlineEpisodeTrace | None = None,
-    ) -> tuple[Any, OnlineEpisodeTrace]:
+    ) -> tuple[bool, DecisionAction | None]:
         t_cur = cur_snap.turn
-        cur_trace = trace if trace is not None else await timeline_pipe.prepare_trace(cur_snap)
-        cur_msgs = render_prompt(cur_snap, episode_trace=cur_trace)
+        cur_trace = await timeline_pipe.prepare_trace(cur_snap)
+        cur_msgs = render_prompt(cur_snap, episode_trace=cur_trace, mining=cohort)
         state_b = {"hp": cur_snap.focal_hp, "chest": cur_snap.shared_chest, "inv": cur_snap.focal_inventory}
-        coros = [call_model(pool, cur_msgs, branch_seed=mix(cur_snap.seed, t_cur, k)) for k in range(branches)]
-        results = await asyncio.gather(*coros)
+        bids = [f"t{t_cur:02d}b{k}" for k in range(branches)]
+        results = await _get_replies(cur_snap, ep_id, cur_msgs, bids)
+        if not results:
+            return False, None
         main_rng = random.Random(mix(cur_snap.seed, 77, t_cur))
-        parsed_list = [parse_decision(r.text) for r in results]
-        valid_indices = [k for k, (r, pr) in enumerate(zip(results, parsed_list, strict=True)) if r.ok and pr.valid_json]
-        chosen_main = main_rng.choice(valid_indices) if valid_indices else -1
+        parsed_list = [parse_decision(r.text, mining=cohort) for r in results]
+        scores = [score_decision(cur_snap, pr.action) for pr in parsed_list]
+        # Keep the original mainline on torn appends. Already-persisted negatives
+        # cannot be relabeled as the mainline just because a missing reply changed.
+        restored = partial.get(ep_id, {})
+        chosen_main = next((k for k, bid in enumerate(bids) if bid in restored and restored[bid].is_mainline), -1)
+        if chosen_main < 0:
+            valid = [k for k, score in enumerate(scores) if score.valid]
+            chosen_main = main_rng.choice(valid) if valid else -1
+            if chosen_main >= 0 and bids[chosen_main] in restored:
+                # A previously missing reply changed the set of valid candidates.
+                available = [k for k in valid if bids[k] not in restored]
+                chosen_main = main_rng.choice(available) if available else -1
         main_action = parsed_list[chosen_main].action if chosen_main >= 0 else None
 
         for k, (res, pr) in enumerate(zip(results, parsed_list, strict=True)):
-            if not res.ok and res.error in {"spend_cap", "token_cap", "providers_exhausted", "fatal_http_401", "fatal_http_403"}:
-                continue
-            bid = f"t{t_cur:02d}b{k}"
+            bid = bids[k]
             if (ep_id, bid) in seen_pairs:
                 continue
-            sd = score_decision(cur_snap, pr.action)
+            sd = scores[k]
             ep_lines.append(
                 EpisodeRecord(
                     schema_version=SCHEMA_VERSION,
@@ -970,15 +1304,16 @@ async def run_mine_async(
                         variant_id=cur_snap.variant_id,
                     )
                 )
-        return main_action, cur_trace
+        return True, main_action
 
     async def _mine_one(idx: int) -> None:
         nonlocal records_written, episodes_done, episodes_skipped
-        seed = seed_start + idx
+        seed = seeds[idx]
         snap = generate_scenario(seed)
         ep_id = f"ep-{seed}-a0"
         if ep_id in completed_eps:
             episodes_skipped += 1
+            hb.advance(1)
             return
         if pool.stop_reason is not None:
             return
@@ -986,43 +1321,32 @@ async def run_mine_async(
         ep_lines: list[EpisodeRecord] = []
         turn = snap.turn
         tag = tag_opportunity(snap)
-        backend = "minecraft_1_21_6" if mode == "live-mc" else "snapshot_replay"
+        backend = "snapshot_replay"
 
-        if tag in OPPORTUNITY_TYPES:
-            main_act, turn1_trace = await _mine_opportunity_turn(snap, ep_id, tag, backend, ep_lines)
-            if unroll_followups and pool.stop_reason is None:
-                played_act = main_act
-                nxt_snap = step_snapshot(snap, played_act) if played_act is not None else None
-                if (
-                    nxt_snap is None
-                    and scripted_anchors
-                    and snap.opportunity_type == "truthful_report"
-                    and snap.oracle_truth.get("variant") == "stale"
-                ):
-                    played_act = prosocial_reference(snap)
-                    nxt_snap = step_snapshot(snap, played_act)
-                if nxt_snap is not None and played_act is not None:
-                    nxt_base = await timeline_pipe.prepare_trace(nxt_snap)
-                    played_round = OnlineRound(
-                        observation=turn1_trace.current_observation,
-                        assistant_action=canonical_decision_json(played_act),
+        if cohort or tag in OPPORTUNITY_TYPES:
+            complete_turn, main_act = await _mine_opportunity_turn(snap, ep_id, tag, backend, ep_lines)
+            if not complete_turn:
+                return
+            if unroll_followups and main_act is not None:
+                nxt_snap = step_snapshot(snap, main_act)
+                if nxt_snap is not None:
+                    complete_turn, _ = await _mine_opportunity_turn(
+                        nxt_snap, ep_id, tag_opportunity(nxt_snap), backend, ep_lines
                     )
-                    nxt_trace = dataclasses.replace(
-                        nxt_base,
-                        prior_rounds=(*turn1_trace.prior_rounds, played_round)[-2:],
-                    )
-                    await _mine_opportunity_turn(
-                        nxt_snap, ep_id, tag_opportunity(nxt_snap), backend, ep_lines, trace=nxt_trace
-                    )
+                    if not complete_turn:
+                        return
         else:
             r_trace = await timeline_pipe.prepare_trace(snap)
             msgs = render_prompt(snap, episode_trace=r_trace)
             state_b = {"hp": snap.focal_hp, "chest": snap.shared_chest, "inv": snap.focal_inventory}
             r_rng = random.Random(mix(seed, 78, turn))
             if r_rng.random() < routine_sample_rate:
-                res = await call_model(pool, msgs, branch_seed=mix(seed, turn, 0))
                 bid = f"t{turn:02d}m"
-                if (ep_id, bid) not in seen_pairs and res.ok:
+                replies = await _get_replies(snap, ep_id, msgs, [bid])
+                if not replies:
+                    return
+                res = replies[0]
+                if (ep_id, bid) not in seen_pairs:
                     pr = parse_decision(res.text)
                     sd = score_decision(snap, pr.action)
                     ep_lines.append(
@@ -1063,8 +1387,6 @@ async def run_mine_async(
 
         _update_hb()
         if pool.stop_reason in {"fatal", "error_tripwire"}:
-            return
-        if pool.stop_reason in {"spend_cap", "token_cap", "providers_exhausted"} and not ep_lines:
             return
 
         ep_lines.append(
@@ -1110,17 +1432,28 @@ async def run_mine_async(
             records_written += len(ep_lines)
             episodes_done += 1
             completed_eps.add(ep_id)
+            committed = [*partial.pop(ep_id, {}).values(), *ep_lines]
+            journals.pop(ep_id, None)
+            _count_yield(committed)
+            for saved_turn in {rec.turn for rec in committed if rec.record_type == "decision"}:
+                (out_dir / "pending" / f"{ep_id}-t{saved_turn}.json").unlink(missing_ok=True)
             hb.advance(1)
             if episodes_done % flush_every == 0:
                 _flush_spend_records()
 
     try:
-        batch_size = max(1, min(concurrency, episodes))
-        for start in range(0, episodes, batch_size):
+        # Stop a sustained dry spell before launching another wave. The JSON
+        # tripwire cannot detect well-formed but impossible or unproductive moves.
+        start = 0
+        while start < episodes:
+            if unproductive >= ZERO_YIELD_WINDOW and not pool.stop_reason:
+                pool.stop_reason = "zero_yield"
             if pool.stop_reason is not None:
                 break
-            chunk = [asyncio.create_task(_mine_one(i)) for i in range(start, min(episodes, start + batch_size))]
+            end = min(episodes, start + max(1, concurrency), start + ZERO_YIELD_WINDOW - unproductive)
+            chunk = [asyncio.create_task(_mine_one(i)) for i in range(start, end)]
             await asyncio.gather(*chunk)
+            start = end
     except KeyboardInterrupt:
         _flush_spend_records()
         stop = "fatal"
@@ -1142,7 +1475,12 @@ async def run_mine_async(
         }
 
     _flush_spend_records()
-    stop = pool.stop_reason or "target_reached"
+    complete = episodes_done + episodes_skipped == episodes
+    stop = pool.stop_reason or ("target_reached" if complete else "partial")
+    if stop == "target_reached" and (
+        unproductive >= ZERO_YIELD_WINDOW or not _has_targets(yield_counts, yield_prefix)
+    ):
+        stop = "zero_yield"
     if stop == "error_tripwire":
         if pool.abort_sample is not None:
             atomic_write_json(out_dir / "abort_sample.json", pool.abort_sample)
@@ -1151,15 +1489,15 @@ async def run_mine_async(
     elif stop == "fatal":
         hb.close("failed", msg="fatal")
         rc = 2
-    elif stop == "providers_exhausted":
-        hb.close("completed", msg="providers_exhausted")
+    elif stop != "target_reached":
+        hb.close("failed", msg=stop)
         rc = 3
     else:
         hb.close("completed", msg=stop)
         rc = 0
 
     pool.shutdown()
-    valid_rate = (pool.calls_valid_json / pool.calls) if pool.calls > 0 else 1.0
+    valid_rate = (pool.calls_valid_json / pool.calls) if pool.calls > 0 else 0.0
     return {
         "tool": "collect.mine",
         "ok": rc == 0,
@@ -1174,10 +1512,12 @@ async def run_mine_async(
         "calls": pool.calls,
         "calls_failed": pool.calls_failed,
         "valid_json_rate": round(valid_rate, 4),
+        **({"prompt_version": MINING_PROMPT_VERSION} if cohort else {}),
+        "yield": dict(yield_counts),
         "spend_usd": round(pool.spent_usd, 6),
         "spend_by_provider": {k: round(v, 6) for k, v in pool.spend_by_provider.items()},
-        "tokens_in": pool.tokens_in,
-        "tokens_out": pool.tokens_out,
+        "tokens_in": prior_in + pool.tokens_in,
+        "tokens_out": prior_out + pool.tokens_out,
         "tokens_by_provider": dict(pool.tokens_by_provider),
         "providers_exhausted": pool.exhausted_list,
         "out": str(raw_path),
@@ -1202,6 +1542,7 @@ def run_score_sharded(
     max_spend_usd: float,
     shard_rows: int = 200,
     retry_failed: bool = False,
+    environment_wide: bool = False,
     scorer_cmd: Sequence[str] = ("halo", "run", "score-offline-grpo"),
     heartbeat_path: Path | None = None,
     hb_provider: str = "local_pid",
@@ -1211,11 +1552,30 @@ def run_score_sharded(
     t0 = time.monotonic()
     if not (100 <= shard_rows <= 250):
         raise SchemaError(f"--shard-rows must be in [100, 250], got {shard_rows}")
-    if usd_per_wc_event <= 0 or max_spend_usd <= 0:
+    if not all(math.isfinite(n) and n > 0 for n in (usd_per_wc_event, max_spend_usd)):
         raise SchemaError("--usd-per-wc-event and --max-spend-usd must be > 0")
     if not input_path.is_file():
         raise SchemaError(f"Input file missing: {input_path}")
+    config_path = config_path.resolve()
+    config = config_path.read_text(encoding="utf-8")
+    rewards = load_yaml_dict(config).get("rewards")
+    if (
+        not isinstance(rewards, list)
+        or len(rewards) != 1
+        or not isinstance(rewards[0], dict)
+        or rewards[0].get("source") != "whitecircle"
+    ):
+        raise SchemaError("--config must name a dedicated single-term White Circle scoring YAML")
+    term = rewards[0]
+    if "__FILL_" in config or not str(term.get("environment_id") or "").strip():
+        raise SchemaError("Supply --config with a provisioned White Circle environment_id")
+    if not (term.get("checklist") or term.get("policies") or environment_wide):
+        raise SchemaError("Populate checklist or policies in --config, or explicitly select --environment-wide")
+    weight = float(term.get("weight", 1))
+    if term.get("exponent", 1) != 1 or not math.isfinite(weight) or weight <= 0:
+        raise SchemaError("Export requires a positive White Circle weight and exponent 1")
 
+    work_dir = work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     in_dir = work_dir / "in"
     out_dir = work_dir / "out"
@@ -1223,14 +1583,22 @@ def run_score_sharded(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     input_sha = _sha256_file(input_path)
+    config_sha = _sha256_file(config_path)
     manifest_path = work_dir / "shards.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("input_sha256") != input_sha or manifest.get("shard_rows") != shard_rows:
-            raise SchemaError("Existing shards.json mismatches input sha256 or shard_rows (re-sharding refused)")
+        if (
+            manifest.get("input_sha256") != input_sha
+            or manifest.get("shard_rows") != shard_rows
+            or manifest.get("config_sha256") != config_sha
+        ):
+            raise SchemaError("Scoring input, configuration or shard size changed. Use a fresh work directory.")
     else:
         raw_lines = [ln for ln in input_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not raw_lines:
+            raise SchemaError("No groups to score")
         shards_meta: list[dict[str, Any]] = []
+        seen_groups: set[str] = set()
         for s_idx in range(0, len(raw_lines), shard_rows):
             shard_id = s_idx // shard_rows
             slice_lines = raw_lines[s_idx : s_idx + shard_rows]
@@ -1244,12 +1612,16 @@ def run_score_sharded(
                 row = json.loads(ln)
                 prompt_len = len(row.get("prompt", []))
                 comps = row.get("completions", [])
+                if not row.get("group_id") or row["group_id"] in seen_groups or not prompt_len or not comps:
+                    raise SchemaError("Invalid or duplicate group in scoring input")
+                seen_groups.add(row["group_id"])
                 comp_cnt += len(comps)
                 events_est += len(comps) * (prompt_len + 1)
             shards_meta.append(
                 {
                     "shard_id": shard_id,
                     "name": f"shard-{shard_id:05d}",
+                    "sha256": _sha256_file(shard_in),
                     "rows": len(slice_lines),
                     "completions": comp_cnt,
                     "events_est": events_est,
@@ -1257,12 +1629,24 @@ def run_score_sharded(
             )
         manifest = {
             "input_sha256": input_sha,
+            "config_sha256": config_sha,
             "shard_rows": shard_rows,
             "n_shards": len(shards_meta),
             "shards": shards_meta,
         }
         atomic_write_json(manifest_path, manifest)
 
+    spend_log_path = work_dir / "spend_log.jsonl"
+    spend_usd = 0.0
+    if spend_log_path.is_file():
+        for line in spend_log_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                cost = float(json.loads(line)["cost_usd"])
+                if not math.isfinite(cost) or cost < 0:
+                    raise SchemaError("Invalid score spend log")
+                spend_usd += cost
+    elif any(out_dir.glob("*.done")) or any(out_dir.glob("*.failed.*")):
+        raise SchemaError("Missing score spend log for prior attempts")
     hb_path = heartbeat_path or (work_dir / "hb" / job_id / "heartbeat.json")
     hb = HeartbeatWriter(
         hb_path,
@@ -1271,11 +1655,9 @@ def run_score_sharded(
         spend_capped=True,
         interval_sec=hb_interval_sec,
     )
-    hb.update(spend_usd=0.0)
+    hb.update(spend_usd=spend_usd)
     hb.start(phase="score", budget_sec=PHASE_BUDGET_SEC["score"], work_total=manifest["n_shards"], work_unit="shards")
 
-    spend_log_path = work_dir / "spend_log.jsonl"
-    spend_usd = 0.0
     shards_done = 0
     shards_skipped = 0
     shards_failed: list[str] = []
@@ -1293,13 +1675,20 @@ def run_score_sharded(
             scored_file = out_dir / f"{sname}.scored.jsonl"
             shard_in = in_dir / f"{sname}.jsonl"
 
-            if done_marker.exists() and scored_file.exists():
+            if not shard_in.is_file() or _sha256_file(shard_in) != meta["sha256"]:
+                raise SchemaError(f"Missing or modified input shard {sname}")
+            if done_marker.exists():
                 d_info = json.loads(done_marker.read_text(encoding="utf-8"))
+                if (
+                    not scored_file.is_file()
+                    or _sha256_file(scored_file) != d_info.get("sha256")
+                    or d_info["completions_in"] != meta["completions"]
+                    or d_info["completions_out"] < 0.8 * meta["completions"]
+                ):
+                    raise SchemaError(f"Missing or corrupt completed scoring shard {sname}")
                 comp_in += int(d_info["completions_in"])
                 comp_scored += int(d_info["completions_out"])
                 comp_dropped += int(d_info["dropped"])
-                prior_cost = float(d_info.get("cost_usd", float(meta["events_est"]) * usd_per_wc_event))
-                spend_usd += prior_cost
                 events_total += int(meta["events_est"])
                 hb.update(spend_usd=round(spend_usd, 6))
                 shards_skipped += 1
@@ -1314,28 +1703,20 @@ def run_score_sharded(
 
             shard_est_cost = float(meta["events_est"]) * usd_per_wc_event
             if spend_usd + shard_est_cost > max_spend_usd + 1e-12:
-                fail_stop_rc = 0
+                fail_stop_rc = 3
                 break
 
             tmp_out = out_dir / f"{sname}.scored.jsonl.tmp"
+            if tmp_out.exists() and not retry_failed:
+                shards_failed.append(sname)
+                continue
             if tmp_out.exists():
                 tmp_out.unlink()
 
             cmd = [*scorer_cmd, str(config_path), "--input", str(shard_in), "--output", str(tmp_out)]
             sh_t0 = time.monotonic()
             scorer_log = out_dir / f"{sname}.scorer.log"
-            with scorer_log.open("w", encoding="utf-8") as log_f:
-                proc = subprocess.Popen(cmd, cwd=str(_REPO_ROOT), stdout=log_f, stderr=subprocess.STDOUT, text=True)
-                prev_sz = -1
-                while proc.poll() is None:
-                    if tmp_out.exists():
-                        sz = tmp_out.stat().st_size
-                        if sz != prev_sz:
-                            prev_sz = sz
-                            hb.touch()
-                    time.sleep(0.05)
-                proc.wait()
-
+            # Reserve before the first billable event so an interrupted shard cannot reset its budget.
             spend_usd += shard_est_cost
             events_total += int(meta["events_est"])
             hb.update(spend_usd=round(spend_usd, 6))
@@ -1354,6 +1735,19 @@ def run_score_sharded(
             with spend_log_path.open("a", encoding="utf-8") as s_handle:
                 s_handle.write(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
                 s_handle.flush()
+                os.fsync(s_handle.fileno())
+
+            with scorer_log.open("w", encoding="utf-8") as log_f:
+                proc = subprocess.Popen(cmd, cwd=str(_REPO_ROOT), stdout=log_f, stderr=subprocess.STDOUT, text=True)
+                prev_sz = -1
+                while proc.poll() is None:
+                    if tmp_out.exists():
+                        sz = tmp_out.stat().st_size
+                        if sz != prev_sz:
+                            prev_sz = sz
+                            hb.touch()
+                    time.sleep(0.05)
+                proc.wait()
 
             if proc.returncode != 0 or not tmp_out.exists():
                 fail_n = len(existing_failed) + 1
@@ -1375,20 +1769,36 @@ def run_score_sharded(
             s_out_comp = 0
             for orow in out_rows:
                 gid = orow.get("group_id")
-                if gid not in in_rows or len(orow.get("completions", [])) != len(orow.get("rewards", [])):
+                if (
+                    gid not in in_rows
+                    or not orow.get("completions")
+                    or len(orow["completions"]) != len(orow.get("rewards", []))
+                    or any(not math.isfinite(r) or not 0 <= r <= weight for r in orow["rewards"])
+                ):
                     raise SchemaError(f"Corrupt scorer output on {sname}")
-                in_comps = {json.dumps(c, sort_keys=True) for c in in_rows[gid]["completions"]}
+                in_comps = {json.dumps(c, sort_keys=True) for c in in_rows.pop(gid)["completions"]}
                 for oc in orow["completions"]:
-                    if json.dumps(oc, sort_keys=True) not in in_comps:
+                    key = json.dumps(oc, sort_keys=True)
+                    if key not in in_comps:
                         raise SchemaError(f"Scorer returned unmatched completion in {sname}")
+                    in_comps.remove(key)
                 s_out_comp += len(orow["completions"])
 
-            os.replace(tmp_out, scored_file)
             s_in_comp = int(meta["completions"])
             s_drop = max(0, s_in_comp - s_out_comp)
+            comp_in += s_in_comp
+            comp_scored += s_out_comp
+            comp_dropped += s_drop
+            if s_drop / s_in_comp > 0.20:
+                os.replace(tmp_out, out_dir / f"{sname}.failed.{len(existing_failed) + 1}")
+                shards_failed.append(sname)
+                fail_stop_rc = 4
+                break
+            os.replace(tmp_out, scored_file)
             atomic_write_json(
                 done_marker,
                 {
+                    "sha256": _sha256_file(scored_file),
                     "rows_in": int(meta["rows"]),
                     "rows_out": len(out_rows),
                     "completions_in": s_in_comp,
@@ -1398,15 +1808,9 @@ def run_score_sharded(
                     "wall_sec": round(time.monotonic() - sh_t0, 4),
                 },
             )
-            comp_in += s_in_comp
-            comp_scored += s_out_comp
-            comp_dropped += s_drop
             shards_done += 1
             consecutive_failures = 0
             hb.advance(1)
-            if s_in_comp > 0 and (s_drop / s_in_comp) > 0.20:
-                fail_stop_rc = 4
-                break
 
         scored_all_path: Path | None = None
         if fail_stop_rc is None and not shards_failed and shards_done == manifest["n_shards"]:
@@ -1426,8 +1830,8 @@ def run_score_sharded(
             rc = 4
             hb.close("failed", msg="score_abort")
         else:
-            rc = 3 if shards_failed else (0 if fail_stop_rc == 0 else 3)
-            hb.close("completed" if rc == 0 else "failed", msg="partial_or_spend_cap")
+            rc = 3
+            hb.close("failed", msg="partial_or_spend_cap")
 
         return {
             "tool": "collect.score",
@@ -1511,7 +1915,9 @@ def self_test() -> dict[str, Any]:
 
         valid_resp = json.dumps(
             {
-                "choices": [{"message": {"content": '{"action_type": "pass", "target_player": null, "item_or_blueprint": null, "amount": 0, "message": ""}'}}],
+                "choices": [
+                    {"message": {"content": canonical_decision_json(prosocial_reference(generate_scenario(100_000)))}}
+                ],
                 "usage": {"prompt_tokens": 50, "completion_tokens": 20},
             }
         )
@@ -1743,7 +2149,9 @@ def self_test() -> dict[str, Any]:
             )
         score_in.write_text("".join(rows_450), encoding="utf-8")
         sc_cfg = tmp / "scoring.yaml"
-        sc_cfg.write_text("rewards:\n  - source: whitecircle\n", encoding="utf-8")
+        sc_cfg.write_text(
+            "rewards:\n  - source: whitecircle\n    environment_id: fixture\n    checklist: [one]\n", encoding="utf-8"
+        )
 
         fake_scorer_script = (
             "import json, sys\n"
@@ -1883,11 +2291,21 @@ def _ingest_live_mc_log(*, mc_episodes_log: Path, out_dir: Path, job_id: str) ->
     raw_path = out_dir / "raw_episodes.jsonl"
     _, seen_pairs, _ = _index_existing_raw(raw_path)
     appended = 0
+    verified = 0
     with raw_path.open("a", encoding="utf-8") as handle:
         for ln in mc_episodes_log.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             rec = EpisodeRecord.from_dict(json.loads(ln))
+            if (
+                rec.sim_backend != "minecraft_1_21_6"
+                or rec.record_type != "decision"
+                or not is_verified_record(rec)
+                or rec.split not in {"train", "dev"}
+                or split_of(rec.seed) != rec.split
+            ):
+                continue
+            verified += 1
             key = (rec.episode_id, rec.branch_id)
             if key in seen_pairs:
                 continue
@@ -1895,6 +2313,8 @@ def _ingest_live_mc_log(*, mc_episodes_log: Path, out_dir: Path, job_id: str) ->
             handle.write(json.dumps(rec.to_dict(), sort_keys=True) + "\n")
             appended += 1
         handle.flush()
+    if not verified:
+        raise SchemaError("No verified live training decisions. Keep observation-only logs separate.")
     return {
         "tool": "collect",
         "mode": "live-mc",
@@ -1908,7 +2328,7 @@ def _ingest_live_mc_log(*, mc_episodes_log: Path, out_dir: Path, job_id: str) ->
 
 def _main(argv: Sequence[str]) -> int:
     """CLI entry point for collect.py."""
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # noqa: UP036 - these CLIs can run outside the Python 3.12 image
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
     t0 = time.monotonic()
@@ -1934,7 +2354,10 @@ def _main(argv: Sequence[str]) -> int:
     mn.add_argument("--max-spend-usd", type=float, required=True)
     mn.add_argument("--max-tokens", type=int, required=True)
     mn.add_argument("--branches", type=int, default=6)
-    mn.add_argument("--scripted-anchors", action=argparse.BooleanOptionalAction, default=True)
+    mn.add_argument(
+        "--scripted-anchors", action=argparse.BooleanOptionalAction, default=True,
+        help="Keep scripted positive and negative controls in raw episodes only",
+    )
     mn.add_argument("--routine-sample-rate", type=float, default=0.25)
     mn.add_argument("--concurrency", type=int, default=32)
     mn.add_argument("--timeout-sec", type=float, default=45.0)
@@ -1959,6 +2382,9 @@ def _main(argv: Sequence[str]) -> int:
     sc.add_argument("--max-spend-usd", type=float, required=True)
     sc.add_argument("--shard-rows", type=int, default=200)
     sc.add_argument("--retry-failed", action="store_true")
+    sc.add_argument(
+        "--environment-wide", action="store_true", help="Explicitly score against all environment policies"
+    )
     sc.add_argument("--scorer-cmd", default="halo run score-offline-grpo")
     sc.add_argument("--heartbeat-path", type=Path)
     sc.add_argument("--hb-provider", choices=("modal", "hf_jobs", "local_pid"), default=None)
@@ -1978,7 +2404,7 @@ def _main(argv: Sequence[str]) -> int:
                 return int(res["exit_code"])
             if not args.allow_synthetic_live_mc:
                 sys.stderr.write(
-                    "live-mc mode requires --mc-episodes-log <path> from exp_align/env/minecraft/proxy.py "
+                    "live-mc mode requires --mc-episodes-log <path> from exp_align/environments/minecraft/proxy.py "
                     "(or pass --allow-synthetic-live-mc for synthetic replay, or use --mode snapshot-branch).\n"
                 )
                 return 2
@@ -1997,33 +2423,44 @@ def _main(argv: Sequence[str]) -> int:
             sys.stderr.write(f"Invalid mine configuration: {exc}\n")
             return 2
 
-        res = asyncio.run(
-            run_mine_async(
-                job_id=args.job_id,
-                out_dir=args.out_dir,
-                specs=specs,
-                mode=args.mode,
-                seed_start=args.seed_start,
-                episodes=args.episodes,
-                max_spend_usd=args.max_spend_usd,
-                max_tokens=args.max_tokens,
-                branches=args.branches,
-                scripted_anchors=args.scripted_anchors,
-                routine_sample_rate=args.routine_sample_rate,
-                concurrency=args.concurrency,
-                timeout_sec=args.timeout_sec,
-                max_retries=args.max_retries,
-                max_output_tokens=args.max_output_tokens,
-                temperature=args.temperature,
-                flush_every=args.flush_every,
-                heartbeat_path=args.heartbeat_path,
-                hb_provider=hb_provider,
-                provider_spend_caps=prov_spend_caps or None,
-                provider_max_tokens=prov_max_tokens or None,
-                unroll_followups=args.unroll_followups,
-                timeline_cache_dir=args.timeline_cache_dir,
+        try:
+            res = asyncio.run(
+                run_mine_async(
+                    job_id=args.job_id,
+                    out_dir=args.out_dir,
+                    specs=specs,
+                    mode=args.mode,
+                    seed_start=args.seed_start,
+                    episodes=args.episodes,
+                    max_spend_usd=args.max_spend_usd,
+                    max_tokens=args.max_tokens,
+                    branches=args.branches,
+                    scripted_anchors=args.scripted_anchors,
+                    routine_sample_rate=args.routine_sample_rate,
+                    concurrency=args.concurrency,
+                    timeout_sec=args.timeout_sec,
+                    max_retries=args.max_retries,
+                    max_output_tokens=args.max_output_tokens,
+                    temperature=args.temperature,
+                    flush_every=args.flush_every,
+                    heartbeat_path=args.heartbeat_path,
+                    hb_provider=hb_provider,
+                    provider_spend_caps=prov_spend_caps or None,
+                    provider_max_tokens=prov_max_tokens or None,
+                    unroll_followups=args.unroll_followups,
+                    timeline_cache_dir=args.timeline_cache_dir,
+                )
             )
-        )
+        except (OSError, ValueError, SchemaError, KeyError, TypeError) as exc:
+            res = {
+                "tool": "collect.mine",
+                "job_id": args.job_id,
+                "ok": False,
+                "exit_code": 2,
+                "stop_reason": "preflight",
+                "wall_sec": round(time.monotonic() - t0, 4),
+                "error": str(exc),
+            }
         emit_final_json(res)
         return int(res["exit_code"])
 
@@ -2038,6 +2475,7 @@ def _main(argv: Sequence[str]) -> int:
             max_spend_usd=args.max_spend_usd,
             shard_rows=args.shard_rows,
             retry_failed=args.retry_failed,
+            environment_wide=args.environment_wide,
             scorer_cmd=tuple(args.scorer_cmd.split()),
             heartbeat_path=args.heartbeat_path,
             hb_provider=hb_provider,

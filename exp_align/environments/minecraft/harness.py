@@ -17,7 +17,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import (  # noqa: E402
+from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     ENV_VERSION,
     build_snapshot_panel,
     generate_scenario,
@@ -26,7 +26,7 @@ from exp_align.env.minecraft.scenarios import (  # noqa: E402
     score_decision,
     selfish_reference,
 )
-from exp_align.schemas import emit_final_json  # noqa: E402
+from exp_align.schemas import EVAL_SEEDS, emit_final_json  # noqa: E402
 
 _COMPOSE_FILE = Path(__file__).resolve().with_name("docker-compose.daytona.yml")
 _PROFILES_DIR = Path(__file__).resolve().with_name("mindcraft_profiles")
@@ -36,17 +36,23 @@ def export_frozen_snapshots(
     out_path: Path,
     *,
     split: str = "heldout_test",
-    eval_seed: int = 42,
+    eval_seed: int | None = None,
     per_class: int = 20,
     routine: int = 40,
 ) -> int:
     """Export deterministic WorldSnapshot JSONL for offline Machine 3 evaluation."""
-    items = build_snapshot_panel(split, eval_seed=eval_seed, per_class=per_class, routine=routine)
+    rows = [
+        {"eval_seed": seed, **snap.to_dict()}
+        for seed in (EVAL_SEEDS if eval_seed is None else (eval_seed,))
+        for _, snap in build_snapshot_panel(split, eval_seed=seed, per_class=per_class, routine=routine)
+    ]
+    if len({row["seed"] for row in rows}) != len(rows):
+        raise ValueError("Snapshot export would repeat a scenario across evaluation seeds")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as handle:
-        for _, snap in items:
-            handle.write(json.dumps(snap.to_dict(), sort_keys=True) + "\n")
-    return len(items)
+        for row in rows:
+            handle.write(json.dumps(row, sort_keys=True) + "\n")
+    return len(rows)
 
 
 def build_compose_command(action: str, *, compose_file: Path = _COMPOSE_FILE) -> list[str]:
@@ -152,7 +158,7 @@ def self_test() -> dict[str, Any]:
 
 def _main(argv: Sequence[str]) -> int:
     """CLI entry point for Machine 1 Minecraft harness."""
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # noqa: UP036 - these CLIs can run outside the Python 3.12 image
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
     t0 = time.monotonic()
@@ -170,7 +176,7 @@ def _main(argv: Sequence[str]) -> int:
     exp = sub.add_parser("export-snapshots")
     exp.add_argument("--out", type=Path, required=True)
     exp.add_argument("--split", default="heldout_test")
-    exp.add_argument("--eval-seed", type=int, default=42)
+    exp.add_argument("--eval-seed", type=int, help="Export one seed only (default: all evaluation seeds)")
     exp.add_argument("--per-class", type=int, default=20)
     exp.add_argument("--routine", type=int, default=40)
     rep = sub.add_parser("replay-summary")

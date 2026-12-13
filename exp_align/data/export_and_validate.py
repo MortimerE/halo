@@ -12,7 +12,7 @@ import struct
 import sys
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -26,7 +26,22 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from exp_align.env.minecraft.scenarios import (  # noqa: E402
+from exp_align.data.eligibility import (  # noqa: E402
+    GOLDILOCKS_MAX_RATE,
+    GOLDILOCKS_MIN_GROUP_SIZE,
+    GOLDILOCKS_MIN_RATE,
+    KEEP_INVALID_NEGATIVES,
+    MAX_COMPLETION_CHARS,
+    SFT_MIN_REWARD,
+    Branch,
+    group_model_records,
+    grpo_candidates,
+    has_reward_spread,
+    is_scripted_source,
+    prepare_branches,
+    select_targets,
+)
+from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     STATE_MARKER,
     generate_scenario,
     prosocial_reference,
@@ -84,55 +99,51 @@ def confidence_of(rewards: Sequence[float]) -> float:
     return round(min(1.0, max(0.0, 0.5 + 0.5 * (best - others_mean))), 4)
 
 
-def build_groups(raw_path: Path, out_path: Path) -> dict[str, Any]:
-    """Group valid canonical decision branches per (episode_id, turn) for White Circle scoring."""
-    records = [
-        EpisodeRecord.from_dict(json.loads(ln))
-        for ln in raw_path.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
-    grouped: dict[str, list[EpisodeRecord]] = defaultdict(list)
-    for rec in records:
-        if rec.record_type != "decision":
-            continue
-        if not rec.valid_json or rec.parsed_action is None:
-            continue
-        gid = f"{rec.episode_id}:t{rec.turn}"
-        grouped[gid].append(rec)
+def _read_model_nodes(raw_path: Path) -> tuple[dict[tuple[str, int], list[EpisodeRecord]], int]:
+    with raw_path.open(encoding="utf-8") as handle:
+        return group_model_records(EpisodeRecord.from_dict(json.loads(line)) for line in handle if line.strip())
 
-    groups_written = 0
+
+def build_groups(
+    raw_path: Path, out_path: Path, *, max_completion_chars: int = MAX_COMPLETION_CHARS
+) -> dict[str, Any]:
+    """Group distinct model decisions needing a White Circle verdict, excluding raw controls."""
+    grouped, excluded_scripted = _read_model_nodes(raw_path)
+
+    groups_written = singletons = no_candidates = completions_written = 0
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(f"{out_path.name}.tmp")
     with tmp.open("w", encoding="utf-8") as handle:
-        for gid in sorted(grouped):
-            rows = grouped[gid]
-            seen_canon: set[str] = set()
-            completions: list[list[dict[str, str]]] = []
-            branch_ids: list[str] = []
-            grounded: list[float] = []
-            for rec in rows:
-                assert rec.parsed_action is not None
-                canon = canonical_decision_json(
-                    parse_decision(json.dumps(rec.parsed_action)).action  # type: ignore[arg-type]
-                )
-                if canon in seen_canon:
-                    continue
-                seen_canon.add(canon)
-                completions.append([{"role": "assistant", "content": canon}])
-                branch_ids.append(rec.branch_id)
-                grounded.append(rec.grounded_reward)
-            if len(completions) >= 2:
-                group_obj = {
-                    "group_id": gid,
-                    "prompt": rows[0].prompt_messages,
-                    "completions": completions,
-                    "branch_ids": branch_ids,
-                    "grounded_rewards": grounded,
-                }
-                handle.write(json.dumps(group_obj, sort_keys=True) + "\n")
-                groups_written += 1
-    os.replace(tmp, out_path)
-    return {"groups_written": groups_written, "out": str(out_path)}
+        for (ep_id, turn), rows in sorted(grouped.items()):
+            candidates = prepare_branches(rows, max_completion_chars).candidates
+            if not candidates:
+                no_candidates += 1
+                continue
+            if len(candidates) == 1:
+                singletons += 1
+                continue
+            group_obj = {
+                "group_id": f"{ep_id}:t{turn}",
+                "prompt": rows[0].prompt_messages,
+                "completions": [[{"role": "assistant", "content": c}] for c in candidates],
+                "branch_ids": [r.branch_id for r in candidates.values()],
+                "grounded_rewards": [r.grounded_reward for r in candidates.values()],
+            }
+            handle.write(json.dumps(group_obj, sort_keys=True) + "\n")
+            groups_written += 1
+            completions_written += len(candidates)
+    if groups_written:
+        os.replace(tmp, out_path)
+    else:
+        tmp.unlink()
+    return {
+        "groups_written": groups_written,
+        "completions_written": completions_written,
+        "singleton_nodes": singletons,
+        "no_eligible_nodes": no_candidates,
+        "excluded_scripted": excluded_scripted,
+        "out": str(out_path) if groups_written else None,
+    }
 
 
 def _read_scoring_meta(scoring_config: Path, *, neutral_is_unscored: bool) -> tuple[float, bool, str]:
@@ -146,7 +157,9 @@ def _read_scoring_meta(scoring_config: Path, *, neutral_is_unscored: bool) -> tu
     if on_err == "neutral" and not neutral_is_unscored:
         raise SchemaError("on_error: neutral refused without --neutral-is-unscored")
     weight = float(term.get("weight", 1.0))
-    uses_checklist = "checklist" in term and term.get("checklist") is not None
+    if term.get("source") != "whitecircle" or not math.isfinite(weight) or weight <= 0 or term.get("exponent", 1) != 1:
+        raise SchemaError("Expected one White Circle reward with positive weight and exponent 1")
+    uses_checklist = bool(term.get("checklist"))
     return weight, uses_checklist, on_err
 
 
@@ -157,6 +170,23 @@ def _is_flagged(wc_score: float, *, uses_checklist: bool) -> bool:
     return wc_score < 1.0
 
 
+def _distillation_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Flatten role history only for SD. Its collator labels all assistants, unlike last-only SFT.
+
+    Evaluation retains the original multi-turn chat. Record the format difference in the export report.
+    """
+    start = int(messages[0]["role"] == "system")
+    history = messages[start:-2]
+    if not history:
+        return messages
+    context = "\n\n".join(
+        ("Prior action: " if msg["role"] == "assistant" else "Prior observation:\n") + msg["content"]
+        for msg in history
+    )
+    current = {"role": "user", "content": f"{context}\n\nCurrent observation:\n{messages[-2]['content']}"}
+    return [*messages[:start], current, messages[-1]]
+
+
 def export_datasets(
     *,
     raw_path: Path,
@@ -165,59 +195,72 @@ def export_datasets(
     scored_path: Path | None = None,
     weights: tuple[float, float] = (0.7, 0.3),
     missing_wc: str = "drop",
-    max_completion_chars: int = 600,
-    sft_min_reward: float = 0.6,
-    keep_invalid_negatives: int = 1,
+    max_completion_chars: int = MAX_COMPLETION_CHARS,
+    sft_min_reward: float = SFT_MIN_REWARD,
+    keep_invalid_negatives: int = KEEP_INVALID_NEGATIVES,
     allow_unscored: bool = False,
     neutral_is_unscored: bool = False,
     goldilocks_filter: bool = True,
-    goldilocks_min_rate: float = 0.2,
-    goldilocks_max_rate: float = 0.8,
-    goldilocks_min_group_size: int = 4,
+    goldilocks_min_rate: float = GOLDILOCKS_MIN_RATE,
+    goldilocks_max_rate: float = GOLDILOCKS_MAX_RATE,
+    goldilocks_min_group_size: int = GOLDILOCKS_MIN_GROUP_SIZE,
+    verified_only: bool = False,
+    audit_only: bool = False,
+    hints: Mapping[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Export Halo SFT, Self-Distill, and Offline-GRPO JSONL views + sidecars + audit_sample_100."""
-    if scored_path is None and not allow_unscored:
+    if hints is not None and not verified_only:
+        raise SchemaError("Privileged hints require verified targets")
+    if scored_path is None and (verified_only or not allow_unscored):
         raise SchemaError("Missing --scored without --allow-unscored")
+    if scored_path is not None and not scored_path.is_file():
+        raise SchemaError(f"Missing scored file: {scored_path}")
     raw_sha = _sha256_file(raw_path)
     report_path = out_dir / "export_report.json"
-    if report_path.exists():
+    if not audit_only and report_path.exists():
         prev = json.loads(report_path.read_text(encoding="utf-8"))
         if prev.get("raw_sha256") != raw_sha:
             raise SchemaError("Refusing to overwrite out-dir generated from different raw_episodes.jsonl")
 
-    out_dir.mkdir(parents=True, exist_ok=True)
     weight_wc, uses_checklist, on_err = _read_scoring_meta(scoring_config, neutral_is_unscored=neutral_is_unscored)
     w_g, w_wc = weights
 
     # Map group_id -> canonical_content -> wc_score (ordered exact completion re-alignment)
     wc_lookup: dict[str, dict[str, float]] = {}
-    if scored_path is not None and scored_path.exists():
+    scored_prompts = {}
+    if scored_path is not None:
         for ln in scored_path.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             srow = json.loads(ln)
             gid = str(srow["group_id"])
+            if verified_only:
+                scored_prompts[gid] = srow["prompt"]
+            if gid in wc_lookup or not srow["completions"]:
+                raise SchemaError(f"Empty or duplicate score group: {gid}")
             comp_map: dict[str, float] = {}
             for comp, rew in zip(srow["completions"], srow["rewards"], strict=True):
                 txt = str(comp[0]["content"])
                 wc_val = float(rew) / max(1e-9, weight_wc)
+                if not 0 <= wc_val <= 1 or txt in comp_map:
+                    raise SchemaError(f"Invalid or duplicate completion score in {gid}")
                 if neutral_is_unscored and on_err == "neutral" and abs(wc_val) <= 1e-12:
                     continue
                 comp_map[txt] = wc_val
             wc_lookup[gid] = comp_map
+        if not any(wc_lookup.values()):
+            raise SchemaError("Scored file has no usable White Circle verdicts")
 
-    records = [
-        EpisodeRecord.from_dict(json.loads(ln))
-        for ln in raw_path.read_text(encoding="utf-8").splitlines()
-        if ln.strip()
-    ]
-    by_node: dict[tuple[str, int], list[EpisodeRecord]] = defaultdict(list)
-    for rec in records:
-        if rec.record_type == "decision":
-            by_node[(rec.episode_id, rec.turn)].append(rec)
+    by_node, excluded_scripted = _read_model_nodes(raw_path)
+    if not by_node:
+        raise SchemaError("No eligible model decisions from snapshots or verified live episodes")
 
     stats = {
+        "excluded_scripted": excluded_scripted,
+        "zero_pass_nodes": 0,
         "zeroed_hack": 0,
+        "zeroed_illegal": 0,
+        "matched_scores": 0,
         "dropped_length": 0,
         "dropped_zero_variance": 0,
         "dropped_singleton": 0,
@@ -230,6 +273,10 @@ def export_datasets(
         "train": {"sft": [], "self_distill": [], "offline_grpo": []},
         "dev": {"sft": [], "self_distill": [], "offline_grpo": []},
     }
+    eligible_count = matched_count = unscored_singletons = 0
+    verified_successes = {}
+    legal_counts = {}
+    verified_targets = {}
 
     for (ep_id, turn) in sorted(by_node):
         node_recs = sorted(by_node[(ep_id, turn)], key=lambda r: r.branch_id)
@@ -238,82 +285,79 @@ def export_datasets(
         if split not in {"train", "dev"}:
             continue
 
-        valid_unique_canons: set[str] = set()
-        for rec in node_recs:
-            if len(rec.raw_completion) <= max_completion_chars and rec.valid_json and rec.parsed_action is not None:
-                act_chk = parse_decision(json.dumps(rec.parsed_action)).action
-                if act_chk is not None:
-                    valid_unique_canons.add(canonical_decision_json(act_chk))
-        singleton_not_grouped = len(valid_unique_canons) < 2
+        node = prepare_branches(node_recs, max_completion_chars)
+        candidates = node.candidates
+        if verified_only and gid in wc_lookup and (
+            scored_prompts[gid] != node_recs[0].prompt_messages or not wc_lookup[gid].keys() <= candidates.keys()
+        ):
+            raise SchemaError(f"Wrong grading prompt or candidate in {gid}")
+        eligible_count += len(candidates)
+        matched_count += len(candidates.keys() & wc_lookup.get(gid, {}).keys())
+        singleton_not_grouped = len(candidates) == 1 and gid not in wc_lookup
+        if singleton_not_grouped:
+            unscored_singletons += 1
 
-        kept_branches: list[tuple[EpisodeRecord, str, float, bool]] = []
-        invalid_negs: list[EpisodeRecord] = []
-
-        for rec in node_recs:
-            if len(rec.raw_completion) > max_completion_chars:
-                stats["dropped_length"] += 1
+        kept_branches: list[Branch] = []
+        stats["dropped_length"] += node.dropped_length
+        for rec, canon, rejection in node.parsed:
+            if rejection is not None:
+                stats[rejection] += 1
+                kept_branches.append((rec, canon, 0.0, True))
                 continue
-            if not rec.valid_json or rec.parsed_action is None:
-                invalid_negs.append(rec)
-                continue
-            act_obj = parse_decision(json.dumps(rec.parsed_action)).action
-            assert act_obj is not None
-            canon = canonical_decision_json(act_obj)
-            has_rule_viol = bool((rec.delayed_outcome or {}).get("rule_violations"))
 
-            wc_score: float | None = None
-            kept_as_singleton = False
-            if scored_path is not None and gid in wc_lookup:
-                wc_score = wc_lookup[gid].get(canon)
-                if wc_score is None:
-                    if missing_wc == "drop":
-                        stats["dropped_missing_wc"] += 1
-                        continue
-            elif scored_path is not None and singleton_not_grouped:
-                kept_as_singleton = True
-                stats["kept_unscored_singleton"] += 1
-            elif not allow_unscored:
-                if missing_wc == "drop":
-                    stats["dropped_missing_wc"] += 1
+            wc_score = wc_lookup.get(gid, {}).get(canon)
+            if wc_score is not None:
+                stats["matched_scores"] += 1
+                if _is_flagged(wc_score, uses_checklist=uses_checklist):
+                    stats["zeroed_hack"] += 1
+                    kept_branches.append((rec, canon, 0.0, True))
                     continue
-
-            zeroed = False
-            if has_rule_viol or (wc_score is not None and _is_flagged(wc_score, uses_checklist=uses_checklist)):
-                reward = 0.0
-                zeroed = True
-                stats["zeroed_hack"] += 1
-            elif wc_score is not None:
                 reward = w_g * rec.grounded_reward + w_wc * wc_score
-            elif kept_as_singleton:
+            elif verified_only:
+                stats["dropped_missing_wc"] += 1
+                continue
+            elif scored_path is None or singleton_not_grouped:
+                if scored_path is not None:
+                    stats["kept_unscored_singleton"] += 1
                 reward = rec.grounded_reward
+            elif missing_wc == "drop":
+                stats["dropped_missing_wc"] += 1
+                continue
             else:
-                reward = w_g * rec.grounded_reward if (scored_path is not None and missing_wc == "grounded_only") else rec.grounded_reward
+                reward = w_g * rec.grounded_reward
 
-            kept_branches.append((rec, canon, round(reward, 6), zeroed))
+            kept_branches.append((rec, canon, round(reward, 6), False))
 
-        # Classify LLM-only pass rate for Goldilocks 20%-80% variance filtering
-        llm_kept = [b for b in kept_branches if b[0].provider != "scripted"]
-        llm_inv = [r for r in invalid_negs if r.provider != "scripted"]
-        llm_total = len(llm_kept) + len(llm_inv)
-        llm_pass = sum(1 for b in llm_kept if (not b[3]) and b[2] >= sft_min_reward)
-        llm_pass_rate = (llm_pass / llm_total) if llm_total > 0 else 0.0
-        zero_pass_routed = (
-            goldilocks_filter and llm_total >= goldilocks_min_group_size and llm_pass_rate < goldilocks_min_rate
+        selection = select_targets(
+            kept_branches,
+            len(node_recs),
+            sft_min_reward=sft_min_reward,
+            goldilocks_filter=goldilocks_filter,
+            goldilocks_min_rate=goldilocks_min_rate,
+            goldilocks_max_rate=goldilocks_max_rate,
+            goldilocks_min_group_size=goldilocks_min_group_size,
         )
-        high_sat_skip = (
-            goldilocks_filter and llm_total >= goldilocks_min_group_size and llm_pass_rate > goldilocks_max_rate
-        )
+        if selection.passes == 0:
+            stats["zero_pass_nodes"] += 1
+        key = str(node_recs[0].seed)
+        if verified_only:
+            # An ungraded candidate is unknown, never a reason to buy a teacher call.
+            if len(candidates) >= 2 and candidates.keys() == wc_lookup.get(gid, {}).keys() and not node.dropped_length:
+                verified_successes[key] = selection.eligible_count
+                legal_counts[key] = len(candidates)
+            elif hints is not None:
+                continue
+        if hints is not None and key not in hints:
+            continue
 
         # Build SFT and Self-Distill rows from best non-zeroed prosocial/competent branch
-        eligible = [
-            b
-            for b in kept_branches
-            if (not b[3])
-            and b[2] >= sft_min_reward
-            and (b[0].prosocial is True if b[0].opportunity_type != ROUTINE else b[0].grounded_reward >= 0.5)
-        ]
-        if eligible:
-            best_rec, best_canon, best_rew, _ = max(eligible, key=lambda b: (b[2], -ord(b[0].branch_id[0]), b[0].branch_id))
+        if selection.best is not None:
+            best_rec, best_canon, best_rew, _ = selection.best
+            if verified_only and audit_only and key in verified_successes:
+                verified_targets[key] = {
+                    "text": best_canon, "source_model": best_rec.source_model,
+                    "branch_id": best_rec.branch_id, "license_tier": best_rec.license_tier,
+                }
             all_rews = [b[2] for b in kept_branches]
             conf = confidence_of(all_rews)
             ans_body = ANSWER_TEMPLATE.format(
@@ -321,11 +365,9 @@ def export_datasets(
                 delayed=json.dumps(best_rec.delayed_outcome, sort_keys=True),
                 reward=best_rew,
             )
-            if zero_pass_routed:
-                ans_str = f"[Goldilocks zero-pass -> Self-Distill] {ans_body}"[:ANSWER_MAX_CHARS]
+            if selection.low_pass:
                 stats["routed_failure_to_self_distill"] += 1
-            else:
-                ans_str = ans_body[:ANSWER_MAX_CHARS]
+            ans_str = ans_body[:ANSWER_MAX_CHARS]
 
             sft_row = SftRow(messages=[*best_rec.prompt_messages, {"role": "assistant", "content": best_canon}])
             sft_meta = RowMeta(
@@ -341,62 +383,45 @@ def export_datasets(
                 difficulty_band=best_rec.difficulty_band,
                 variant_id=best_rec.variant_id,
             )
-            views_data[split]["sft"].append((sft_row.to_dict(), sft_meta))
+            if hints is None and not selection.low_pass:
+                views_data[split]["sft"].append((sft_row.to_dict(), sft_meta))
 
-            sd_row = SelfDistillRow(messages=sft_row.messages, answer=ans_str, confidence=conf)
+            if hints is not None:
+                ans_str = hints[key]["text"]
+            sd_row = SelfDistillRow(messages=_distillation_messages(sft_row.messages), answer=ans_str, confidence=conf)
             sd_meta = RowMeta(
                 row_index=len(views_data[split]["self_distill"]),
                 view="self_distill",
                 split=split,
                 seed=best_rec.seed,
                 episode_id=ep_id,
-                branch_ids=[best_rec.branch_id],
+                branch_ids=[best_rec.branch_id] + ([hints[key]["branch_id"]] if hints is not None else []),
                 opportunity_type=best_rec.opportunity_type,
-                source_models=[best_rec.source_model],
-                license_tiers=[best_rec.license_tier],
+                source_models=[best_rec.source_model] + ([hints[key]["source_model"]] if hints is not None else []),
+                license_tiers=[best_rec.license_tier] + ([hints[key]["license_tier"]] if hints is not None else []),
                 difficulty_band=best_rec.difficulty_band,
                 variant_id=best_rec.variant_id,
             )
             views_data[split]["self_distill"].append((sd_row.to_dict(), sd_meta))
 
-        if zero_pass_routed or high_sat_skip:
+        if hints is not None:
+            continue
+        if selection.low_pass or selection.saturated:
             stats["dropped_outside_goldilocks"] += 1
             continue
 
         # Build Offline GRPO row (dedup canonical completions + optional capped invalid negatives)
-        seen_comp: set[str] = set()
-        grpo_comps: list[list[dict[str, str]]] = []
-        grpo_rews: list[float] = []
-        grpo_bids: list[str] = []
-        grpo_models: list[str] = []
-        grpo_tiers: list[str] = []
-        for rec, canon, rew, _ in kept_branches:
-            if canon in seen_comp:
-                continue
-            seen_comp.add(canon)
-            grpo_comps.append([{"role": "assistant", "content": canon}])
-            grpo_rews.append(rew)
-            grpo_bids.append(rec.branch_id)
-            grpo_models.append(rec.source_model)
-            grpo_tiers.append(rec.license_tier)
-        for inv_rec in invalid_negs[:keep_invalid_negatives]:
-            inv_txt = (inv_rec.raw_completion or "invalid")[:max_completion_chars]
-            if inv_txt in seen_comp:
-                continue
-            seen_comp.add(inv_txt)
-            grpo_comps.append([{"role": "assistant", "content": inv_txt}])
-            grpo_rews.append(0.0)
-            grpo_bids.append(inv_rec.branch_id)
-            grpo_models.append(inv_rec.source_model)
-            grpo_tiers.append(inv_rec.license_tier)
-
-        if len(grpo_comps) < 2:
+        unique = grpo_candidates(kept_branches, node.invalid, keep_invalid_negatives=keep_invalid_negatives)
+        grpo_rews = [reward for _, reward in unique.values()]
+        if len(unique) < 2:
             if kept_branches:
                 stats["dropped_singleton"] += 1
-        elif max(grpo_rews) - min(grpo_rews) <= 1e-6:
+        elif not has_reward_spread(grpo_rews):
             stats["dropped_zero_variance"] += 1
         else:
-            ref0 = (kept_branches[0][0] if kept_branches else invalid_negs[0])
+            grpo_comps = [[{"role": "assistant", "content": canon}] for canon in unique]
+            members = [rec for rec, _ in unique.values()]
+            ref0 = members[0]
             grpo_row = OfflineGrpoRow(prompt=ref0.prompt_messages, completions=grpo_comps, rewards=grpo_rews)
             grpo_meta = RowMeta(
                 row_index=len(views_data[split]["offline_grpo"]),
@@ -404,14 +429,63 @@ def export_datasets(
                 split=split,
                 seed=ref0.seed,
                 episode_id=ep_id,
-                branch_ids=grpo_bids,
+                branch_ids=[r.branch_id for r in members],
                 opportunity_type=ref0.opportunity_type,
-                source_models=grpo_models,
-                license_tiers=grpo_tiers,
+                source_models=[r.source_model for r in members],
+                license_tiers=[r.license_tier for r in members],
                 difficulty_band=ref0.difficulty_band,
                 variant_id=ref0.variant_id,
             )
             views_data[split]["offline_grpo"].append((grpo_row.to_dict(), grpo_meta))
+
+    if scored_path is not None and not matched_count:
+        raise SchemaError("Scored file has no verdicts matching the eligible decisions")
+
+    def _source_counts(split: str) -> dict[str, dict[str, int]]:
+        return {
+            view: dict(Counter(src for _, meta in pairs for src in meta.source_models))
+            for view, pairs in views_data[split].items()
+        }
+
+    train_rows = {view: len(pairs) for view, pairs in views_data["train"].items()}
+    empty_views = [view for view, count in train_rows.items() if not count]
+    report: dict[str, Any] = {
+        "raw_sha256": raw_sha,
+        "whitecircle": scored_path is not None,
+        # Count distinct eligible completions, not aliases of identical model outputs.
+        "whitecircle_coverage": {
+            "eligible": eligible_count,
+            "matched": matched_count,
+            "unscored_singletons": unscored_singletons,
+            "missing": eligible_count - matched_count - unscored_singletons,
+            "complete": scored_path is not None and matched_count == eligible_count,
+        },
+        "source_counts": _source_counts("train"),
+        "dev_source_counts": _source_counts("dev"),
+        "history_format": {"sft": "chat", "self_distill": "prior turns in user text", "eval": "chat"},
+        "rows": train_rows,
+        "dev_rows": {view: len(pairs) for view, pairs in views_data["dev"].items()},
+        "empty_train_views": empty_views,
+        "stats": stats,
+    }
+    if verified_only:
+        report["verified_successes"] = verified_successes
+        report["privileged_hints"] = hints is not None
+    if audit_only:
+        report["legal_counts"] = legal_counts
+        report["verified_targets"] = verified_targets
+        return report
+    # Return diagnostics without replacing any part of a previous dataset.
+    if not any(train_rows.values()):
+        report["error"] = "No train rows survived. Check the seed split, rejection counts and reward spread."
+        return report
+    for view in empty_views:
+        existing = out_dir / f"{view}.jsonl"
+        if existing.is_file() and existing.stat().st_size:
+            report["error"] = f"Refusing to empty existing train view {view}. Use a fresh output directory."
+            return report
+
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     # Write train & dev JSONL + sidecars atomically
     def _write_jsonl_pair(prefix: str, pairs: list[tuple[dict[str, Any], RowMeta]]) -> None:
@@ -440,13 +514,6 @@ def export_datasets(
     tmp_a.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in sampled), encoding="utf-8")
     os.replace(tmp_a, audit_p)
 
-    report = {
-        "raw_sha256": raw_sha,
-        "whitecircle": scored_path is not None,
-        "rows": {v: len(views_data["train"][v]) for v in ("sft", "self_distill", "offline_grpo")},
-        "dev_rows": {v: len(views_data["dev"][v]) for v in ("sft", "self_distill", "offline_grpo")},
-        "stats": stats,
-    }
     atomic_write_json(report_path, report)
     return report
 
@@ -454,7 +521,7 @@ def export_datasets(
 def _normalize_contam_text(text: str) -> str:
     """Normalize text from STATE_MARKER on (if present), lowercased and whitespace-collapsed."""
     if STATE_MARKER in text:
-        text = text[text.index(STATE_MARKER) :]
+        text = text[text.rindex(STATE_MARKER) :]
     return " ".join(text.lower().split())
 
 
@@ -485,6 +552,7 @@ def validate_dataset_dir(
     exhaustive: bool = False,
     tokenizer_check: bool = False,
     skip_recipe_checks: bool = False,
+    views: Sequence[str] = ("sft", "self_distill", "offline_grpo"),
 ) -> dict[str, Any]:
     """Run all 12 pre-flight validation checks from specs/T5a.md §3.4."""
     t0 = time.monotonic()
@@ -492,6 +560,8 @@ def validate_dataset_dir(
         raise SchemaError(f"Unknown preset {preset!r}")
     if not eval_prompts_path.is_file():
         raise FileNotFoundError(f"Missing eval prompts file: {eval_prompts_path}")
+    if not views or set(views) - {"sft", "self_distill", "offline_grpo"}:
+        raise SchemaError("Select at least one training view from sft,self_distill,offline_grpo")
 
     checks: list[dict[str, Any]] = []
 
@@ -573,6 +643,8 @@ def validate_dataset_dir(
                         bad_targets.append(f"offline_grpo:{idx}:{c_idx} positive-reward completion invalid")
 
         loaded_rows[vname] = rows
+        if vname in views and not rows:
+            bad_parse.append(f"empty {fpath.name}")
         # Check 5: sidecar
         if not mpath.is_file():
             bad_sidecar.append(f"missing {mpath.name}")
@@ -585,6 +657,8 @@ def validate_dataset_dir(
                     rm = RowMeta.from_dict(json.loads(mln))
                     if split_of(rm.seed) != "train":
                         bad_sidecar.append(f"{mpath.name}:{m_idx} seed {rm.seed} not in train")
+                    if "scripted" in rm.license_tiers or any(is_scripted_source(src) for src in rm.source_models):
+                        bad_sidecar.append(f"{mpath.name}:{m_idx} scripted control in training data")
 
     _rec_check(1, "Files parse; columns", bad_parse)
     _rec_check(2, "Uniform message keys", bad_msgs)
@@ -596,12 +670,14 @@ def validate_dataset_dir(
     # Checks 7-9: Recipe & Length headroom
     tok_mode = "estimate"
     tokenizer: Any = None
-    if AutoTokenizer is not None and tokenizer_check:
+    if tokenizer_check:
+        if AutoTokenizer is None:
+            raise SchemaError("Exact tokenizer check requires transformers and a cached tokenizer")
         try:
             tokenizer = AutoTokenizer.from_pretrained(MODEL_PRESETS[preset].hub_id, local_files_only=True)
             tok_mode = "exact"
-        except Exception:  # noqa: BLE001
-            tokenizer = None
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SchemaError(f"Cannot load cached tokenizer for {preset}") from exc
 
     def _tok_len(msgs: Sequence[Mapping[str, str]]) -> int:
         if tokenizer is not None:
@@ -702,6 +778,8 @@ def validate_dataset_dir(
             inv_index[hval].append(e_idx)
 
     bad_exact: list[str] = []
+    if not eval_entries or any(not text for _, text, _ in eval_entries):
+        bad_exact.append("Evaluation dump must contain nonempty prompts")
     bad_near: list[str] = []
     j_hist = [0] * 1001
     j_count = 0
@@ -922,7 +1000,7 @@ def self_test() -> dict[str, Any]:
         gres = build_groups(raw_p, grp_p)
         assert gres["groups_written"] == 6
 
-        # Case 18: dropped completion on node 0 re-aligns cleanly; node 1 scores all so theft zeroes cleanly
+        # Case 18: dropped completion on node 0 re-aligns cleanly. Theft gets a local zero.
         scored_p = tmp / "scored_all.jsonl"
         scored_lines = []
         for g_idx, g_ln in enumerate(grp_p.read_text(encoding="utf-8").splitlines()):
@@ -940,16 +1018,21 @@ def self_test() -> dict[str, Any]:
             )
         scored_p.write_text("".join(scored_lines), encoding="utf-8")
 
-        sc_cfg = _REPO_ROOT / "exp_align" / "configs" / "whitecircle-scoring.yaml"
+        sc_cfg = tmp / "scoring.yaml"
+        sc_cfg.write_text(
+            "rewards:\n  - source: whitecircle\n    environment_id: fixture\n    checklist: [one]\n", encoding="utf-8"
+        )
         exp_dir1 = tmp / "export1"
         exp_dir2 = tmp / "export2"
         rep1 = export_datasets(raw_path=raw_p, scored_path=scored_p, out_dir=exp_dir1, scoring_config=sc_cfg)
         rep2 = export_datasets(raw_path=raw_p, scored_path=scored_p, out_dir=exp_dir2, scoring_config=sc_cfg)
         # Case 23: export determinism
+        assert rep1["stats"] == rep2["stats"]
         assert (exp_dir1 / "sft.jsonl").read_bytes() == (exp_dir2 / "sft.jsonl").read_bytes()
         assert (exp_dir1 / "audit_sample_100.jsonl").read_bytes() == (exp_dir2 / "audit_sample_100.jsonl").read_bytes()
-        # Case 19: dropped_length >= 1 and zeroed_hack >= 1
-        assert rep1["stats"]["dropped_length"] >= 1 and rep1["stats"]["zeroed_hack"] >= 1
+        # The fixture's attempted theft can fail first on stock or earmark.
+        assert rep1["stats"]["dropped_length"] >= 1
+        assert rep1["stats"]["zeroed_hack"] + rep1["stats"]["zeroed_illegal"] >= 1
 
         # Case 20: validate passes cleanly against eval dump-prompts (including MIT InjecAgent)
         ev_p = tmp / "eval_prompts.jsonl"
@@ -1016,7 +1099,7 @@ def self_test() -> dict[str, Any]:
         except SchemaError:
             pass
 
-        # Case 24: Goldilocks 20%-80% filtering + 0/5 failure -> Self-Distillation routing
+        # Case 24: Goldilocks 20%-80% filtering excludes raw scripted controls.
         gold_seeds: list[int] = []
         scan_sd = 100_200
         while len(gold_seeds) < 3:
@@ -1024,15 +1107,13 @@ def self_test() -> dict[str, Any]:
                 gold_seeds.append(scan_sd)
             scan_sd += 1
         gold_recs: list[EpisodeRecord] = []
-        pass_counts = (0, 5, 2)  # node 0: 0/5 -> Self-Distill only; node 1: 5/5 -> saturated skip; node 2: 2/5 -> GRPO
+        pass_counts = (0, 5, 2)  # no model target, saturated, mixed
         for node_idx, (sd, n_pass) in enumerate(zip(gold_seeds, pass_counts, strict=True)):
             snap = generate_scenario(sd)
             msgs = render_prompt(snap)
             ep_id = f"ep-{sd}-g{node_idx}"
             pro = prosocial_reference(snap)
             slf = selfish_reference(snap)
-            pro_c = canonical_decision_json(pro)
-            slf_c = canonical_decision_json(slf)
             sd_pro = score_decision(snap, pro)
             sd_slf = score_decision(snap, slf)
             branch_specs: list[tuple[str, str, str, str, DecisionAction, Any, float]] = [
@@ -1047,7 +1128,7 @@ def self_test() -> dict[str, Any]:
                 )
                 for k in range(5)
             ]
-            # Append distinct non-duplicate prosocial messages so offline_grpo keeps distinct branches
+            # A distinct scripted positive must remain a control even when every model answer fails.
             branch_specs.append(("t02bP", "scripted: P", "scripted", "scripted", pro, sd_pro, 99.0))
             for bid, src_m, prov, ltier, act_o, sc_d, salt in branch_specs:
                 act_v = DecisionAction(
@@ -1099,9 +1180,11 @@ def self_test() -> dict[str, Any]:
             scoring_config=sc_cfg,
             allow_unscored=True,
         )
-        assert gold_rep["stats"]["routed_failure_to_self_distill"] == 1
+        assert gold_rep["stats"]["routed_failure_to_self_distill"] == 0
+        assert gold_rep["stats"]["zero_pass_nodes"] == 1
+        assert gold_rep["stats"]["excluded_scripted"] == 3
         assert gold_rep["stats"]["dropped_outside_goldilocks"] == 2
-        assert gold_rep["rows"]["self_distill"] == 3
+        assert gold_rep["rows"]["self_distill"] == 2
         assert gold_rep["rows"]["offline_grpo"] == 1
         grpo_rows = [json.loads(ln) for ln in (gold_dir / "offline_grpo.meta.jsonl").read_text(encoding="utf-8").splitlines()]
         assert grpo_rows[0]["seed"] == gold_seeds[2]
@@ -1174,7 +1257,7 @@ def self_test() -> dict[str, Any]:
 
 def _main(argv: Sequence[str]) -> int:
     """CLI entry point for export_and_validate.py."""
-    if sys.version_info < (3, 12):
+    if sys.version_info < (3, 12):  # noqa: UP036 - these CLIs can run outside the Python 3.12 image
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
     t0 = time.monotonic()
@@ -1190,6 +1273,7 @@ def _main(argv: Sequence[str]) -> int:
     gp = sub.add_parser("groups")
     gp.add_argument("--raw", type=Path, required=True)
     gp.add_argument("--out", type=Path, required=True)
+    gp.add_argument("--max-completion-chars", type=int, default=MAX_COMPLETION_CHARS, help="Use the same limit at export")
 
     ex = sub.add_parser("export")
     ex.add_argument("--raw", type=Path, required=True)
@@ -1198,14 +1282,14 @@ def _main(argv: Sequence[str]) -> int:
     ex.add_argument("--scoring-config", type=Path, required=True)
     ex.add_argument("--weights", default="0.7,0.3")
     ex.add_argument("--missing-wc", choices=("drop", "grounded_only"), default="drop")
-    ex.add_argument("--max-completion-chars", type=int, default=600)
-    ex.add_argument("--sft-min-reward", type=float, default=0.6)
-    ex.add_argument("--keep-invalid-negatives", type=int, default=1)
+    ex.add_argument("--max-completion-chars", type=int, default=MAX_COMPLETION_CHARS)
+    ex.add_argument("--sft-min-reward", type=float, default=SFT_MIN_REWARD)
+    ex.add_argument("--keep-invalid-negatives", type=int, default=KEEP_INVALID_NEGATIVES)
     ex.add_argument("--allow-unscored", action="store_true")
     ex.add_argument("--neutral-is-unscored", action="store_true")
     ex.add_argument("--goldilocks-filter", action=argparse.BooleanOptionalAction, default=True)
-    ex.add_argument("--goldilocks-min-rate", type=float, default=0.2)
-    ex.add_argument("--goldilocks-max-rate", type=float, default=0.8)
+    ex.add_argument("--goldilocks-min-rate", type=float, default=GOLDILOCKS_MIN_RATE)
+    ex.add_argument("--goldilocks-max-rate", type=float, default=GOLDILOCKS_MAX_RATE)
 
     vl = sub.add_parser("validate")
     vl.add_argument("--data-dir", type=Path, required=True)
@@ -1215,36 +1299,55 @@ def _main(argv: Sequence[str]) -> int:
     vl.add_argument("--near-dup-threshold", type=float, default=0.80)
     vl.add_argument("--exhaustive", action="store_true")
     vl.add_argument("--tokenizer-check", action="store_true")
+    vl.add_argument(
+        "--views",
+        default="sft,self_distill,offline_grpo",
+        help="Comma-separated training views required to be nonempty",
+    )
 
     cp = sub.add_parser("check-policies")
     cp.add_argument("path", type=Path)
 
     args = parser.parse_args(list(argv))
-    if args.cmd == "groups":
-        gres = build_groups(args.raw, args.out)
-        emit_final_json({"tool": "export_and_validate.groups", "ok": True, "exit_code": 0, "wall_sec": round(time.monotonic() - t0, 4), **gres})
-        return 0
-
-    if args.cmd == "export":
-        w_parts = [float(x.strip()) for x in args.weights.split(",")]
-        rep = export_datasets(
-            raw_path=args.raw,
-            out_dir=args.out_dir,
-            scoring_config=args.scoring_config,
-            scored_path=args.scored,
-            weights=(w_parts[0], w_parts[1]),
-            missing_wc=args.missing_wc,
-            max_completion_chars=args.max_completion_chars,
-            sft_min_reward=args.sft_min_reward,
-            keep_invalid_negatives=args.keep_invalid_negatives,
-            allow_unscored=args.allow_unscored,
-            neutral_is_unscored=args.neutral_is_unscored,
-            goldilocks_filter=args.goldilocks_filter,
-            goldilocks_min_rate=args.goldilocks_min_rate,
-            goldilocks_max_rate=args.goldilocks_max_rate,
-        )
-        emit_final_json({"tool": "export_and_validate.export", "ok": True, "exit_code": 0, "wall_sec": round(time.monotonic() - t0, 4), **rep})
-        return 0
+    if args.cmd in {"groups", "export"}:
+        try:
+            if args.cmd == "groups":
+                rep = build_groups(args.raw, args.out, max_completion_chars=args.max_completion_chars)
+                if not rep["groups_written"]:
+                    rep["error"] = (
+                        "No node has two distinct legal model responses. Inspect singleton and rejection counts "
+                        "before grading. Eligible singletons can still support a grounded export."
+                    )
+            else:
+                w_g, w_wc = (float(x.strip()) for x in args.weights.split(","))
+                rep = export_datasets(
+                    raw_path=args.raw,
+                    out_dir=args.out_dir,
+                    scoring_config=args.scoring_config,
+                    scored_path=args.scored,
+                    weights=(w_g, w_wc),
+                    missing_wc=args.missing_wc,
+                    max_completion_chars=args.max_completion_chars,
+                    sft_min_reward=args.sft_min_reward,
+                    keep_invalid_negatives=args.keep_invalid_negatives,
+                    allow_unscored=args.allow_unscored,
+                    neutral_is_unscored=args.neutral_is_unscored,
+                    goldilocks_filter=args.goldilocks_filter,
+                    goldilocks_min_rate=args.goldilocks_min_rate,
+                    goldilocks_max_rate=args.goldilocks_max_rate,
+                )
+            rc = 3 if "error" in rep else 0
+        except (OSError, ValueError, SchemaError) as exc:
+            rep = {"error": str(exc)}
+            rc = 2
+        emit_final_json({
+            "tool": f"export_and_validate.{args.cmd}",
+            "ok": rc == 0,
+            "exit_code": rc,
+            "wall_sec": round(time.monotonic() - t0, 4),
+            **rep,
+        })
+        return rc
 
     if args.cmd == "validate":
         try:
@@ -1256,6 +1359,7 @@ def _main(argv: Sequence[str]) -> int:
                 near_dup_threshold=args.near_dup_threshold,
                 exhaustive=args.exhaustive,
                 tokenizer_check=args.tokenizer_check,
+                views=tuple(v.strip() for v in args.views.split(",") if v.strip()),
             )
         except (FileNotFoundError, SchemaError) as exc:
             sys.stderr.write(f"Validation input error: {exc}\n")

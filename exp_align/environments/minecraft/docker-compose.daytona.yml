@@ -47,7 +47,7 @@ services:
       MAX_SPEND_USD: "${EXP_ALIGN_MC_MAX_SPEND_USD:-10.0}"
     command:
       - python
-      - /workspace/exp_align/env/minecraft/proxy.py
+      - /workspace/exp_align/environments/minecraft/proxy.py
       - --host
       - 127.0.0.1
       - --port
@@ -114,7 +114,9 @@ services:
         fi
         if [ "$$BOT_RUNNER" = "live_bridge" ]; then
           node /opt/exp_align/live_bridge.js --live --host "$$MINECRAFT_HOST" --port "$$MINECRAFT_PORT" --username P0_Focal --proxy-url http://127.0.0.1:8787/v1 --model "$$EXP_ALIGN_FOCAL_MODEL" &
-          exec node main.js --profiles /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
+          node main.js --profiles /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json &
+          wait -n
+          exit 1
         else
           exec node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
         fi

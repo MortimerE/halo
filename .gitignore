@@ -82,6 +82,8 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+#allow specific environment files
+!./exp_align/env
 
 # mypy
 .mypy_cache/

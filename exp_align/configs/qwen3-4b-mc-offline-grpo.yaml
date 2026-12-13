@@ -25,7 +25,7 @@ gradient_checkpointing_kwargs:
   use_reentrant: false
 dataloader_num_workers: 4
 model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
-output_dir: /outputs/runs/__FILL_JOB_ID__/ckpt
+output_dir: /outputs/runs/offline-grpo/ckpt
 
 dataset:
   - /outputs/datasets/mc-v1/offline_grpo.jsonl

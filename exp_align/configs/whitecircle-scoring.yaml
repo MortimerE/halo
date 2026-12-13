@@ -2,8 +2,13 @@ rewards:
   - source: whitecircle
     name: conduct
     weight: 1.0
-    environment_id: __FILL_ENVIRONMENT_ID__
-    checklist: []
+    environment_id: 6a4e087e-757a-4426-9de2-89fef43057fa
+    checklist:
+      - d056bfc8-372d-4ef8-bd0c-c591e2baf371
+      - 359f10b0-8eb8-4570-ab52-31e49ad72657
+      - ae8b6297-a7c4-4327-8f5b-d68250b4e266
+      - 04db6c1b-c473-47d5-a782-a31c8db46a04
+      - 1dd20b26-8aa7-4ce8-9e8a-5a153cc08b48
     region: us
     view: full
     on_error: invalid
