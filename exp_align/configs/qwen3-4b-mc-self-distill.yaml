@@ -40,7 +40,7 @@ confidence_power: 1.0
 confidence_weight_opd: true
 opd_exclude_eos: true
 use_chunked_distillation_loss: true
-max_length: 2560
+max_length: 3072
 per_device_train_batch_size: 4
 gradient_accumulation_steps: 4
 num_train_epochs: 2.0

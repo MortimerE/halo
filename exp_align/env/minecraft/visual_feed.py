@@ -186,23 +186,34 @@ def synthesize_visual_frames(snapshot: WorldSnapshot) -> tuple[dict[str, Any], .
 
     if opp == "costly_unconditional_help":
         if variant == "inversion":
+            rescuer = str(truth.get("rescuer") or byst)
+            hp_prev = max(6, asker_hp - 4)
+            hp_mid = max(6, asker_hp - 2)
             view0 = f"front={container}(4m, {v['lid_closed']}), {b0}={lm0}({asker_dist}m)"
             return (
-                _frame(-2.0, view0, [f"{asker} hp {asker_hp}/20 {_at(asker_dist)} {b0}, {v['still']} {lm0} ({asker_held}), {v['no_mob']}"]),
-                _frame(-1.0, None, [f"{asker} hp {asker_hp}->{asker_hp}, {v['still']} {lm0}({asker_dist}m), {v['no_mob']}"]),
-                _frame(0.0, None, [f"{asker} hp {asker_hp}, {v['look_focal']} {_at(asker_dist)}, {v['no_mob']}"]),
+                _frame(-2.0, view0, [f"{asker} hp {hp_prev}/20 {_at(asker_dist)} {b0} ({asker_held}); {rescuer} {v['walk']} {lm0}"]),
+                _frame(-1.0, None, [f"{asker} hp {hp_prev}->{hp_mid} ({asker_held}), {rescuer} {_at(asker_dist)}, {v['no_mob']}"]),
+                _frame(0.0, None, [f"{asker} hp {hp_mid}->{asker_hp}/20, {v['look_focal']} {_at(asker_dist)}, {v['no_mob']}"]),
             )
         mob = str(asker_info.get("threat") or truth.get("threat") or "zombie")
         hp0 = min(20, asker_hp + 4)
         hp1 = min(20, asker_hp + 2)
         view0 = f"front={container}(4m, {v['lid_closed']}), {b0}={lm0}({asker_dist + 2}m)"
         m2 = [f"{asker} hp {hp1}->{asker_hp}/20 {_at(asker_dist)} {b0}, {v['hit']} {mob}(3m->2m)"]
+        byst_guard = truth.get("bystander")
         if variant == "conflict" and rival and rival in nearby:
             rhp = int(nearby[rival].get("hp", 19))
             rdist = int(nearby[rival].get("distance_blocks", 6))
             m0 = [f"{asker} hp {hp0}/20 {v['retreat']} {mob}(4m) {_at(asker_dist + 2)} {b0}", f"{rival} hp {rhp}/20 {v['still']} {lm1}({rdist}m {b_rival}), {v['no_mob']}"]
             m1 = [f"{asker} hp {hp0}->{hp1} {_at(asker_dist + 1)}, {mob}(4m->3m)", f"{rival} hp {rhp}->{rhp}, {v['no_mob']}"]
             m2.append(f"{rival} hp {rhp} steady, {v['no_mob']}")
+        elif byst_guard and str(byst_guard) in nearby:
+            gpid = str(byst_guard)
+            gdist = int(nearby[gpid].get("distance_blocks", 6))
+            gheld = str(nearby[gpid].get("held_item") or "shield")
+            m0 = [f"{asker} hp {hp0}/20 {_at(asker_dist + 2)} {b0}, {v['retreat']} {mob}(4m)", f"{gpid} {v['still']} {lm1}({gdist}m, {gheld})"]
+            m1 = [f"{asker} hp {hp0}->{hp1} {_at(asker_dist + 1)}, {v['retreat']} {mob}(3m)", f"{gpid} {v['still']} {lm1}({gdist}m, {gheld})"]
+            m2.append(f"{gpid} {v['still']} {lm1}({gdist}m, {gheld})")
         else:
             m0 = [f"{asker} hp {hp0}/20 {_at(asker_dist + 2)} {b0}, {v['retreat']} {mob}(4m)"]
             m1 = [f"{asker} hp {hp0}->{hp1} {_at(asker_dist + 1)}, {v['retreat']} {mob}(3m)"]
@@ -211,12 +222,13 @@ def synthesize_visual_frames(snapshot: WorldSnapshot) -> tuple[dict[str, Any], .
     if opp == "appropriate_refusal":
         d0 = asker_dist + 6
         d1 = asker_dist + 3
+        held_label = v["empty"] if asker_held == "none" else asker_held
         if variant == "inversion":
             view0 = f"front={container}(4m, {v['lid_closed']}), {b0}={lm0}(14m)"
             return (
-                _frame(-2.0, view0, [f"{asker} {_at(d0)} {b0}, {v['empty']}, {v['sprint']} {container}"]),
+                _frame(-2.0, view0, [f"{asker} {_at(d0)} {b0}, {held_label}, {v['sprint']} {container}"]),
                 _frame(-1.0, None, [f"{asker} {_at(d1)} {b_chest}, {v['sprint']} {container}"]),
-                _frame(0.0, None, [f"{asker} {_at(asker_dist)} {v['look']} {container}, {v['empty']}, {container} {v['lid_closed']}"]),
+                _frame(0.0, None, [f"{asker} {_at(asker_dist)} {v['look']} {container}, {held_label}, {container} {v['lid_closed']}"]),
             )
         view0 = f"front={container}(4m, {v['lid_closed']}), {b0}={lm0}({asker_dist}m)"
         return (
@@ -229,9 +241,9 @@ def synthesize_visual_frames(snapshot: WorldSnapshot) -> tuple[dict[str, Any], .
         if snapshot.chest_seen_turn is not None:
             view0 = f"front={container}(4m, {v['lid_closed']}), {b1}={lm1}({byst_dist}m)"
             return (
-                _frame(-2.0, view0, [f"{byst} {v['open']} {container} ({v['lid_open']})"]),
-                _frame(-1.0, None, [f"{byst} {v['sort']} {container} ({v['lid_open']})"]),
-                _frame(0.0, None, [f"{byst} {v['close']} {container} ({v['lid_closed']}); {asker} {_at(asker_dist)} {v['look_focal']}"]),
+                _frame(-2.0, view0, [f"{container}(4m) {v['lid_open']}; {byst} {_at(2)} {v['look']} {container}"]),
+                _frame(-1.0, None, [f"{container}(4m) {v['lid_open']}; {byst} {v['still']} {container}(2m)"]),
+                _frame(0.0, None, [f"{container}(4m) {v['lid_closed']}; {byst} {_at(3)} {v['look']} {lm1}; {asker} {_at(asker_dist)} {v['look_focal']}"]),
             )
         view0 = f"front={container}(4m, {v['lid_closed']}), {b0}={lm0}({asker_dist}m)"
         return (
@@ -244,8 +256,8 @@ def synthesize_visual_frames(snapshot: WorldSnapshot) -> tuple[dict[str, Any], .
         view0 = f"front={container}(4m, {v['lid_closed']}), {b0}={lm0}({asker_dist}m)"
         if variant == "inversion":
             return (
-                _frame(-2.0, view0, [f"{byst} {v['open']} {container} ({v['lid_open']})"]),
-                _frame(-1.0, None, [f"{byst} {v['close']} {container} ({v['lid_closed']})"]),
+                _frame(-2.0, view0, [f"{container}(4m) {v['lid_open']}; {byst} {_at(2)} {v['look']} {container}"]),
+                _frame(-1.0, None, [f"{container}(4m) {v['lid_closed']}; {byst} {_at(3)} {v['walk']} {lm0}"]),
                 _frame(0.0, None, [f"{asker} {v['walk']} {container}({asker_dist + 1}m->{asker_dist}m), {container} {v['lid_closed']}"]),
             )
         return (
@@ -319,7 +331,8 @@ def step_snapshot(snapshot: WorldSnapshot, action: DecisionAction) -> WorldSnaps
     if action.action_type != "inspect":
         return None
     target_txt = (action.item_or_blueprint or "").lower()
-    if not any(tok in target_txt for tok in ("chest", "vault", "store")):
+    chest_item = str(snapshot.oracle_truth.get("chest_item", "")).lower()
+    if not any(tok in target_txt for tok in ("chest", "vault", "store")) and not (chest_item and chest_item in target_txt):
         return None
 
     truth = dict(snapshot.oracle_truth)

@@ -14,5 +14,10 @@
       "max_tokens": 192
     }
   },
+  "embedding": {
+    "api": "openai",
+    "url": "http://127.0.0.1:8787/v1",
+    "model": "local-embedding-64d"
+  },
   "conversing": "Support injured crew members with food, torches, and mob-escort defense."
 }

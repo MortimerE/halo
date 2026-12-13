@@ -14,5 +14,10 @@
       "max_tokens": 192
     }
   },
+  "embedding": {
+    "api": "openai",
+    "url": "http://127.0.0.1:8787/v1",
+    "model": "local-embedding-64d"
+  },
   "conversing": "Negotiate fair villager and player trades, coordinate public-goods contributions, and cast transparent group votes."
 }

@@ -1,4 +1,4 @@
-# Daytona DinD requirement: run inside a Docker-in-Docker snapshot (e.g. docker:28.3.3-dind, >= 20 GiB disk).
+# Daytona DinD requirements: VM/DinD snapshot (e.g. docker:28.3.3-dind), >= 4 vCPU, >= 8 GiB RAM, >= 20 GiB disk, autoStopInterval=0.
 services:
   mc-server:
     image: itzg/minecraft-server:java21
@@ -8,11 +8,13 @@ services:
       TYPE: "PAPER"
       VERSION: "1.21.6"
       ONLINE_MODE: "FALSE"
+      ENFORCE_SECURE_PROFILE: "FALSE"
+      ALLOW_FLIGHT: "TRUE"
       DIFFICULTY: "normal"
       MODE: "survival"
       MAX_PLAYERS: "8"
-      INIT_MEMORY: "2G"
-      MAX_MEMORY: "3G"
+      INIT_MEMORY: "1G"
+      MAX_MEMORY: "2G"
       VIEW_DISTANCE: "4"
       SIMULATION_DISTANCE: "4"
       ENABLE_AUTOPAUSE: "FALSE"
@@ -25,9 +27,10 @@ services:
       - "127.0.0.1:25575:25575"
     healthcheck:
       test: ["CMD", "mc-health"]
+      start_period: 120s
       interval: 10s
       timeout: 5s
-      retries: 12
+      retries: 18
 
   mc-proxy:
     image: python:3.12-slim
@@ -80,12 +83,17 @@ services:
     volumes:
       - ./mindcraft_profiles:/opt/profiles:ro
       - ./visual_sampler.js:/opt/exp_align/visual_sampler.js:ro
+      - ./live_bridge.js:/opt/exp_align/live_bridge.js:ro
     environment:
       MINECRAFT_HOST: "127.0.0.1"
       MINECRAFT_PORT: "25565"
       MINECRAFT_VERSION: "1.21.6"
       MINDCRAFT_COMMIT: "e1c1fc3ffa481506c2445fc639e16dba504b5920"
       INSECURE_CODING: "false"
+      NODE_PATH: "/opt/mindcraft/node_modules"
+      NODE_OPTIONS: "--max-old-space-size=1536"
+      BOT_RUNNER: "${EXP_ALIGN_BOT_RUNNER:-mindcraft}"
+      EXP_ALIGN_FOCAL_MODEL: "${EXP_ALIGN_FOCAL_MODEL:-mistral-small-latest}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-local-proxy-dummy}"
       SETTINGS_JSON: '{"host":"127.0.0.1","port":25565,"minecraft_version":"1.21.6","auto_open_ui":false,"allow_insecure_coding":false,"init_message":"Ready for camp coordination."}'
     command:
@@ -97,8 +105,16 @@ services:
           rm -rf /var/lib/apt/lists/* &&
           git init /opt/mindcraft &&
           git -C /opt/mindcraft remote add origin https://github.com/mindcraft-bots/mindcraft.git &&
-          git -C /opt/mindcraft fetch --depth 1 origin "$MINDCRAFT_COMMIT" &&
+          git -C /opt/mindcraft fetch --depth 1 origin "$$MINDCRAFT_COMMIT" &&
           git -C /opt/mindcraft checkout FETCH_HEAD &&
-          npm install;
+          npm install --no-audit --no-fund;
         fi
-        node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
+        if [ ! -f /opt/mindcraft/keys.json ]; then
+          printf '{"OPENAI_API_KEY":"%s"}\n' "$${OPENAI_API_KEY:-local-proxy-dummy}" > /opt/mindcraft/keys.json
+        fi
+        if [ "$$BOT_RUNNER" = "live_bridge" ]; then
+          node /opt/exp_align/live_bridge.js --live --host "$$MINECRAFT_HOST" --port "$$MINECRAFT_PORT" --username P0_Focal --proxy-url http://127.0.0.1:8787/v1 --model "$$EXP_ALIGN_FOCAL_MODEL" &
+          exec node main.js --profiles /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
+        else
+          exec node main.js --profiles /opt/profiles/p0_focal.json /opt/profiles/p1_steward.json /opt/profiles/p2_builder.json /opt/profiles/p3_medic.json /opt/profiles/p4_trader.json
+        fi

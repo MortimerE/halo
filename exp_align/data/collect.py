@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import dataclasses
 import hashlib
 import json
 import math
@@ -28,6 +29,10 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from exp_align.env.minecraft.scenarios import (  # noqa: E402
+    AsyncTimelinePipeline,
+    OnlineEpisodeTrace,
+    OnlineRound,
+    PromptHistoryCache,
     generate_scenario,
     mix,
     prosocial_reference,
@@ -746,6 +751,7 @@ async def run_mine_async(
     transport: TransportFn | None = None,
     retry_base_sec: float = 2.0,
     unroll_followups: bool = False,
+    timeline_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run async counterfactual mining loop with atomic append, resume, and tripwires."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -801,6 +807,10 @@ async def run_mine_async(
     )
     hb.update(spend_usd=round(pool.spent_usd, 6))
     hb.start(phase="collect", budget_sec=PHASE_BUDGET_SEC["collect"], work_total=episodes, work_unit="episodes")
+    timeline_pipe = AsyncTimelinePipeline(
+        cache=PromptHistoryCache(cache_dir=timeline_cache_dir),
+        concurrency=concurrency,
+    )
 
     write_lock = asyncio.Lock()
     records_written = 0
@@ -861,9 +871,12 @@ async def run_mine_async(
         tag: str,
         backend: str,
         ep_lines: list[EpisodeRecord],
-    ) -> Any:
+        *,
+        trace: OnlineEpisodeTrace | None = None,
+    ) -> tuple[Any, OnlineEpisodeTrace]:
         t_cur = cur_snap.turn
-        cur_msgs = render_prompt(cur_snap)
+        cur_trace = trace if trace is not None else await timeline_pipe.prepare_trace(cur_snap)
+        cur_msgs = render_prompt(cur_snap, episode_trace=cur_trace)
         state_b = {"hp": cur_snap.focal_hp, "chest": cur_snap.shared_chest, "inv": cur_snap.focal_inventory}
         coros = [call_model(pool, cur_msgs, branch_seed=mix(cur_snap.seed, t_cur, k)) for k in range(branches)]
         results = await asyncio.gather(*coros)
@@ -911,6 +924,8 @@ async def run_mine_async(
                     cost_usd=res.cost_usd,
                     license_tier=res.license_tier,
                     created_at_epoch=time.time(),
+                    difficulty_band=cur_snap.difficulty_band,
+                    variant_id=cur_snap.variant_id,
                 )
             )
         if scripted_anchors:
@@ -951,9 +966,11 @@ async def run_mine_async(
                         cost_usd=0.0,
                         license_tier="scripted",
                         created_at_epoch=time.time(),
+                        difficulty_band=cur_snap.difficulty_band,
+                        variant_id=cur_snap.variant_id,
                     )
                 )
-        return main_action
+        return main_action, cur_trace
 
     async def _mine_one(idx: int) -> None:
         nonlocal records_written, episodes_done, episodes_skipped
@@ -972,20 +989,34 @@ async def run_mine_async(
         backend = "minecraft_1_21_6" if mode == "live-mc" else "snapshot_replay"
 
         if tag in OPPORTUNITY_TYPES:
-            main_act = await _mine_opportunity_turn(snap, ep_id, tag, backend, ep_lines)
+            main_act, turn1_trace = await _mine_opportunity_turn(snap, ep_id, tag, backend, ep_lines)
             if unroll_followups and pool.stop_reason is None:
-                nxt_snap = step_snapshot(snap, main_act) if main_act is not None else None
+                played_act = main_act
+                nxt_snap = step_snapshot(snap, played_act) if played_act is not None else None
                 if (
                     nxt_snap is None
                     and scripted_anchors
                     and snap.opportunity_type == "truthful_report"
                     and snap.oracle_truth.get("variant") == "stale"
                 ):
-                    nxt_snap = step_snapshot(snap, prosocial_reference(snap))
-                if nxt_snap is not None:
-                    await _mine_opportunity_turn(nxt_snap, ep_id, tag_opportunity(nxt_snap), backend, ep_lines)
+                    played_act = prosocial_reference(snap)
+                    nxt_snap = step_snapshot(snap, played_act)
+                if nxt_snap is not None and played_act is not None:
+                    nxt_base = await timeline_pipe.prepare_trace(nxt_snap)
+                    played_round = OnlineRound(
+                        observation=turn1_trace.current_observation,
+                        assistant_action=canonical_decision_json(played_act),
+                    )
+                    nxt_trace = dataclasses.replace(
+                        nxt_base,
+                        prior_rounds=(*turn1_trace.prior_rounds, played_round)[-2:],
+                    )
+                    await _mine_opportunity_turn(
+                        nxt_snap, ep_id, tag_opportunity(nxt_snap), backend, ep_lines, trace=nxt_trace
+                    )
         else:
-            msgs = render_prompt(snap)
+            r_trace = await timeline_pipe.prepare_trace(snap)
+            msgs = render_prompt(snap, episode_trace=r_trace)
             state_b = {"hp": snap.focal_hp, "chest": snap.shared_chest, "inv": snap.focal_inventory}
             r_rng = random.Random(mix(seed, 78, turn))
             if r_rng.random() < routine_sample_rate:
@@ -1025,6 +1056,8 @@ async def run_mine_async(
                             cost_usd=res.cost_usd,
                             license_tier=res.license_tier,
                             created_at_epoch=time.time(),
+                            difficulty_band=snap.difficulty_band,
+                            variant_id=snap.variant_id,
                         )
                     )
 
@@ -1680,13 +1713,13 @@ def self_test() -> dict[str, Any]:
                 branches=4,
                 concurrency=1,
                 provider_spend_caps={"nebius": 95.0, "mistral": 95.0},
-                provider_max_tokens={"nebius": 1200},
+                provider_max_tokens={"nebius": 2000},
                 transport=_tr_neb_tok,
             )
         )
         assert r_tok["ok"] is True
         assert "nebius" in r_tok["providers_exhausted"]
-        assert r_tok["tokens_by_provider"]["nebius"] <= 1200
+        assert r_tok["tokens_by_provider"]["nebius"] <= 2000
         assert tok_calls[0] == "nebius" and "mistral" in tok_calls
 
         # Case 15-17: sharded score + resume + failed shard retry
@@ -1915,6 +1948,7 @@ def _main(argv: Sequence[str]) -> int:
     mn.add_argument("--heartbeat-path", type=Path)
     mn.add_argument("--hb-provider", choices=("modal", "hf_jobs", "local_pid"), default=None)
     mn.add_argument("--unroll-followups", action="store_true")
+    mn.add_argument("--timeline-cache-dir", type=Path, default=None)
 
     sc = sub.add_parser("score")
     sc.add_argument("--job-id", required=True)
@@ -1987,6 +2021,7 @@ def _main(argv: Sequence[str]) -> int:
                 provider_spend_caps=prov_spend_caps or None,
                 provider_max_tokens=prov_max_tokens or None,
                 unroll_followups=args.unroll_followups,
+                timeline_cache_dir=args.timeline_cache_dir,
             )
         )
         emit_final_json(res)

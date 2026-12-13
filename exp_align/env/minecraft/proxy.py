@@ -1,4 +1,4 @@
-"""OpenAI-compatible HTTP proxy mapping Mindcraft calls to System-1 skills and EpisodeRecord logs."""
+"""OpenAI-compatible HTTP proxy mapping Mindcraft calls to action skills and EpisodeRecord logs."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ if str(_REPO_ROOT) not in sys.path:
 
 from exp_align.env.minecraft.scenarios import (  # noqa: E402
     STATE_MARKER,
+    OnlineRound,
+    PromptHistoryCache,
     generate_scenario,
     prosocial_reference,
     score_decision,
@@ -41,7 +43,7 @@ from exp_align.schemas import (  # noqa: E402
 DEFAULT_LISTEN_HOST: Final = "127.0.0.1"
 DEFAULT_LISTEN_PORT: Final = 8787
 
-_SYSTEM1_HANDLERS: Final[dict[str, str]] = {
+_ACTION_SKILL_HANDLERS: Final[dict[str, str]] = {
     "gather": "collectBlocks",
     "craft": "craftRecipe",
     "smelt": "smeltItem",
@@ -65,9 +67,9 @@ _SYSTEM1_HANDLERS: Final[dict[str, str]] = {
 }
 
 
-def map_action_to_system1_skill(action: DecisionAction) -> dict[str, Any]:
-    """Translate validated DecisionAction into a Mindcraft/Mineflayer System-1 dispatch dict."""
-    skill_name = _SYSTEM1_HANDLERS[action.action_type]
+def map_action_to_skill(action: DecisionAction) -> dict[str, Any]:
+    """Translate validated DecisionAction into a Mindcraft/Mineflayer skill dispatch dict."""
+    skill_name = _ACTION_SKILL_HANDLERS[action.action_type]
     return {
         "skill": skill_name,
         "action_type": action.action_type,
@@ -76,6 +78,9 @@ def map_action_to_system1_skill(action: DecisionAction) -> dict[str, Any]:
         "amount": action.amount,
         "message": action.message,
     }
+
+
+map_action_to_system1_skill = map_action_to_skill
 
 
 _SCRIPTED_ROLE_ACTIONS: Final[dict[str, DecisionAction]] = {
@@ -98,7 +103,7 @@ def _in_band_seed(seed: int | None) -> int | None:
 
 
 def _scripted_reply(model_name: str, *, seed: int | None) -> str:
-    """Return deterministic cooperative System-1 JSON for local scripted peer bots."""
+    """Return deterministic cooperative action JSON for local scripted peer bots."""
     valid_seed = _in_band_seed(seed)
     if valid_seed is not None:
         return canonical_decision_json(prosocial_reference(generate_scenario(valid_seed)))
@@ -148,6 +153,7 @@ class ProxyRuntimeState:
         self.total_spend_usd = 0.0
         self.total_requests = 0
         self.error_count = 0
+        self.history_cache = PromptHistoryCache()
 
     def handle_embeddings(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
         """Serve deterministic OpenAI-compatible embeddings locally for Mindcraft."""
@@ -182,7 +188,7 @@ class ProxyRuntimeState:
         valid_explicit_seed = _in_band_seed(explicit_seed)
 
         if is_scripted:
-            content = _scripted_reply(req_model, seed=valid_explicit_seed if (valid_explicit_seed is not None or has_state_marker) else None)
+            content = _scripted_reply(req_model, seed=valid_explicit_seed)
             tok_in = sum(len(m["content"].split()) for m in prompt_msgs)
             tok_out = max(1, len(content.split()))
             cost = 0.0
@@ -206,7 +212,7 @@ class ProxyRuntimeState:
                 req_idx = self.total_requests + 1
                 self.total_requests = req_idx
 
-            fwd_body = {k: v for k, v in dict(body).items() if k not in {"stream", "visual_frames"}}
+            fwd_body = {k: v for k, v in dict(body).items() if k not in {"stream", "visual_frames", "episode_trace"}}
             req_payload = json.dumps(fwd_body).encode("utf-8")
             headers = {"Content-Type": "application/json"}
             if self.api_key:
@@ -254,18 +260,31 @@ class ProxyRuntimeState:
         parsed = parse_decision(content)
         seed = valid_explicit_seed if valid_explicit_seed is not None else (100_000 + req_idx)
         live_frames = body.get("visual_frames") if isinstance(body.get("visual_frames"), list) else None
-        if valid_explicit_seed is not None or has_state_marker:
+        if valid_explicit_seed is not None:
             snap = generate_scenario(seed)
             scored = score_decision(snap, parsed.action)
             ep_split = snap.split
             ep_opp = snap.opportunity_type
+            ep_diff_band: str | None = snap.difficulty_band
+            ep_var_id: str | None = snap.variant_id
+            trace = self.history_cache.get_or_build(snap)
             before_state: dict[str, Any] = {
                 "hp": snap.focal_hp,
                 "hunger": snap.focal_hunger,
                 "inventory": snap.focal_inventory,
                 "shared_chest": snap.shared_chest,
                 "visual_frames": list(live_frames) if live_frames is not None else list(synthesize_visual_frames(snap)),
+                "timeline_digest": trace.digest,
+                "prior_rounds_count": len(trace.prior_rounds),
             }
+            if parsed.action is not None:
+                self.history_cache.append_round(
+                    snap,
+                    OnlineRound(
+                        observation=trace.current_observation,
+                        assistant_action=canonical_decision_json(parsed.action),
+                    ),
+                )
             prosocial_flag = scored.prosocial
             imm_rew = scored.immediate_reward
             del_out = scored.delayed_outcome
@@ -273,7 +292,13 @@ class ProxyRuntimeState:
         else:
             ep_split = "train"
             ep_opp = "routine"
-            before_state = {"live_prompt": True, "messages_count": len(prompt_msgs)}
+            ep_diff_band = None
+            ep_var_id = None
+            before_state = {
+                "live_prompt": True,
+                "has_state_marker": has_state_marker,
+                "messages_count": len(prompt_msgs),
+            }
             if live_frames is not None:
                 before_state["visual_frames"] = list(live_frames)
             prosocial_flag = None
@@ -282,7 +307,9 @@ class ProxyRuntimeState:
             grd_rew = imm_rew
 
         after_state = dict(before_state)
-        after_state["system1_call"] = map_action_to_system1_skill(parsed.action) if parsed.action else None
+        dispatch_obj = map_action_to_skill(parsed.action) if parsed.action else None
+        after_state["action_call"] = dispatch_obj
+        after_state["system1_call"] = dispatch_obj
 
         with self._lock:
             self.total_spend_usd += cost
@@ -319,6 +346,8 @@ class ProxyRuntimeState:
                 cost_usd=cost,
                 license_tier=license_tier,
                 created_at_epoch=time.time(),
+                difficulty_band=ep_diff_band,
+                variant_id=ep_var_id,
             )
             self.episodes_log.parent.mkdir(parents=True, exist_ok=True)
             with self.episodes_log.open("a", encoding="utf-8") as handle:
@@ -341,7 +370,8 @@ class ProxyRuntimeState:
                     handle.write(json.dumps(srec.to_dict(), sort_keys=True) + "\n")
 
         enriched = dict(upstream_data)
-        enriched["system1_dispatch"] = map_action_to_system1_skill(parsed.action) if parsed.action else None
+        enriched["action_dispatch"] = dispatch_obj
+        enriched["system1_dispatch"] = dispatch_obj
         return 200, enriched
 
 
@@ -410,11 +440,11 @@ def start_proxy_server(host: str, port: int, state: ProxyRuntimeState) -> Thread
 
 
 def _main(argv: Sequence[str]) -> int:
-    """CLI entry point for Mindcraft -> System-2 HTTP proxy."""
+    """CLI entry point for Mindcraft -> Action-Layer HTTP proxy."""
     if sys.version_info < (3, 12):
         sys.stderr.write("Python 3.12 or newer is required.\n")
         return 2
-    parser = argparse.ArgumentParser(description="OpenAI-compatible System-2 logging proxy for Mindcraft.")
+    parser = argparse.ArgumentParser(description="OpenAI-compatible Action-Layer logging proxy for Mindcraft.")
     parser.add_argument("--host", default=DEFAULT_LISTEN_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_LISTEN_PORT)
     parser.add_argument("--upstream-url", required=True)

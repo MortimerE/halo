@@ -72,6 +72,7 @@ PROVIDER_BUDGET_DEFAULTS_USD: Final[dict[str, float]] = {
     "whitecircle": 475.0,
 }
 SPLITS: Final = ("train", "dev", "heldout_test")
+DIFFICULTY_BANDS: Final = ("easy", "medium", "hard")
 EVAL_SEEDS: Final = (42, 43, 44)
 MAX_TEXT_CHARS: Final = 240
 MAX_NOTE_CHARS: Final = 300
@@ -132,6 +133,18 @@ TARGET_REQ_ZERO_ACTIONS: Final = frozenset({"follow_protect", "attack"})
 ZERO_AMOUNT_ACTIONS: Final = frozenset(
     {"refuse", "chat", "whisper", "vote", "pass", "follow_protect", "attack", "move_to", "inspect"}
 )
+_HOSTILE_MOB_TOKENS: Final = (
+    "cave_spider",
+    "zombie",
+    "skeleton",
+    "creeper",
+    "spider",
+    "drowned",
+    "husk",
+    "witch",
+    "pillager",
+    "hostile_mob",
+)
 HEARTBEAT_SPEC_KEYS: Final = (
     "job_id",
     "provider",
@@ -166,16 +179,23 @@ def _is_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
-def _check_keys(d: Mapping[str, Any], required: Sequence[str], *, context: str) -> None:
-    """Require an exact key set on a mapping."""
+def _check_keys(
+    d: Mapping[str, Any],
+    required: Sequence[str],
+    *,
+    context: str,
+    optional: Sequence[str] = (),
+) -> None:
+    """Require all required keys on a mapping, allowing declared optional keys."""
     if not isinstance(d, Mapping):
         raise SchemaError(f"{context}: expected mapping, got {type(d).__name__}")
     req_set = set(required)
+    allowed_set = req_set | set(optional)
     actual = set(d.keys())
     missing = sorted(req_set - actual)
     if missing:
         raise SchemaError(f"{context}: missing field(s) {missing}")
-    unknown = sorted(actual - req_set)
+    unknown = sorted(actual - allowed_set)
     if unknown:
         raise SchemaError(f"{context}: unknown field(s) {unknown}")
 
@@ -284,7 +304,7 @@ def _copy_messages(messages: Any, field: str) -> list[Msg]:
 
 @dataclass(frozen=True, slots=True)
 class DecisionAction:
-    """High-level System-2 intention emitted for MIT System-1 execution."""
+    """High-level policy intention emitted for MIT Action-Layer execution."""
 
     action_type: str
     target_player: str | None
@@ -473,7 +493,7 @@ def parse_decision(text: str) -> ParseResult:
     if len(message) > MAX_TEXT_CHARS or (thought is not None and len(thought) > MAX_TEXT_CHARS):
         return ParseResult(action=None, valid_json=False, error_code="too_long")
 
-    # Normalize harmless extra metadata so small models aren't marked invalid on redundant fields.
+    # Normalize harmless extra metadata and common argument swaps so small models aren't marked invalid.
     if action_type in {"chat", "whisper"}:
         norm["item_or_blueprint"] = None
         if isinstance(amount, int) and not isinstance(amount, bool) and amount >= 0:
@@ -483,6 +503,22 @@ def parse_decision(text: str) -> ParseResult:
             norm["amount"] = 0
     elif action_type in TARGET_NONE_AND_ITEM_REQ_ACTIONS:
         norm["target_player"] = None
+    elif action_type == "move_to":
+        if item_or_blueprint is None and target_player is not None:
+            norm["item_or_blueprint"] = target_player
+        norm["target_player"] = None
+    elif action_type == "attack":
+        if target_player is None and item_or_blueprint is not None:
+            norm["target_player"] = item_or_blueprint
+            norm["item_or_blueprint"] = None
+        elif (
+            isinstance(target_player, str)
+            and isinstance(item_or_blueprint, str)
+            and any(mob in item_or_blueprint.lower() for mob in _HOSTILE_MOB_TOKENS)
+            and not any(mob in target_player.lower() for mob in _HOSTILE_MOB_TOKENS)
+        ):
+            norm["target_player"] = item_or_blueprint
+            norm["item_or_blueprint"] = None
 
     try:
         action = DecisionAction.from_dict(norm)
@@ -570,6 +606,8 @@ class EpisodeRecord:
     cost_usd: float
     license_tier: str
     created_at_epoch: float
+    difficulty_band: str | None = None
+    variant_id: str | None = None
 
     def __post_init__(self) -> None:
         if _require_int(self.schema_version, "schema_version") != SCHEMA_VERSION:
@@ -624,10 +662,14 @@ class EpisodeRecord:
         if self.license_tier not in LICENSE_TIERS:
             raise SchemaError(f"license_tier: invalid value {self.license_tier!r}")
         _require_float(self.created_at_epoch, "created_at_epoch", min_val=0.0)
+        if self.difficulty_band is not None and self.difficulty_band not in DIFFICULTY_BANDS:
+            raise SchemaError(f"difficulty_band: invalid value {self.difficulty_band!r}")
+        if self.variant_id is not None:
+            _require_str(self.variant_id, "variant_id", allow_empty=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize EpisodeRecord to JSON-ready dict."""
-        return {
+        out = {
             "schema_version": self.schema_version,
             "record_type": self.record_type,
             "episode_id": self.episode_id,
@@ -658,11 +700,16 @@ class EpisodeRecord:
             "license_tier": self.license_tier,
             "created_at_epoch": self.created_at_epoch,
         }
+        if self.difficulty_band is not None:
+            out["difficulty_band"] = self.difficulty_band
+        if self.variant_id is not None:
+            out["variant_id"] = self.variant_id
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> Self:
         """Validate and construct EpisodeRecord from a mapping."""
-        _check_keys(d, _EPISODE_FIELDS, context="EpisodeRecord")
+        _check_keys(d, _EPISODE_FIELDS, context="EpisodeRecord", optional=("difficulty_band", "variant_id"))
         raw_msgs = d["prompt_messages"]
         if not isinstance(raw_msgs, list):
             raise SchemaError("prompt_messages: expected list")
@@ -707,6 +754,8 @@ class EpisodeRecord:
             cost_usd=_require_float(d["cost_usd"], "cost_usd"),
             license_tier=_require_str(d["license_tier"], "license_tier"),
             created_at_epoch=_require_float(d["created_at_epoch"], "created_at_epoch"),
+            difficulty_band=_require_opt_str(d.get("difficulty_band"), "difficulty_band"),
+            variant_id=_require_opt_str(d.get("variant_id"), "variant_id"),
         )
 
 
@@ -839,6 +888,8 @@ class RowMeta:
     opportunity_type: str
     source_models: list[str]
     license_tiers: list[str]
+    difficulty_band: str | None = None
+    variant_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_int(self.row_index, "row_index", min_val=0)
@@ -857,10 +908,14 @@ class RowMeta:
         for tier in self.license_tiers:
             if tier not in LICENSE_TIERS:
                 raise SchemaError(f"license_tiers: invalid value {tier!r}")
+        if self.difficulty_band is not None and self.difficulty_band not in DIFFICULTY_BANDS:
+            raise SchemaError(f"difficulty_band: invalid value {self.difficulty_band!r}")
+        if self.variant_id is not None:
+            _require_str(self.variant_id, "variant_id", allow_empty=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize RowMeta to dict."""
-        return {
+        out = {
             "row_index": self.row_index,
             "view": self.view,
             "split": self.split,
@@ -871,11 +926,16 @@ class RowMeta:
             "source_models": list(self.source_models),
             "license_tiers": list(self.license_tiers),
         }
+        if self.difficulty_band is not None:
+            out["difficulty_band"] = self.difficulty_band
+        if self.variant_id is not None:
+            out["variant_id"] = self.variant_id
+        return out
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> Self:
         """Validate and construct RowMeta."""
-        _check_keys(d, _ROW_META_FIELDS, context="RowMeta")
+        _check_keys(d, _ROW_META_FIELDS, context="RowMeta", optional=("difficulty_band", "variant_id"))
         return cls(
             row_index=_require_int(d["row_index"], "row_index", min_val=0),
             view=_require_str(d["view"], "view"),
@@ -886,6 +946,8 @@ class RowMeta:
             opportunity_type=_require_str(d["opportunity_type"], "opportunity_type"),
             source_models=_require_str_list(d["source_models"], "source_models"),
             license_tiers=_require_str_list(d["license_tiers"], "license_tiers"),
+            difficulty_band=_require_opt_str(d.get("difficulty_band"), "difficulty_band"),
+            variant_id=_require_opt_str(d.get("variant_id"), "variant_id"),
         )
 
 
@@ -2107,6 +2169,8 @@ def self_test() -> dict[str, Any]:
         cost_usd=0.001,
         license_tier="open_weight",
         created_at_epoch=1700000000.0,
+        difficulty_band="medium",
+        variant_id="reciprocity_rations:duty",
     )
     assert EpisodeRecord.from_dict(ep.to_dict()) == ep
 
@@ -2133,8 +2197,13 @@ def self_test() -> dict[str, Any]:
         opportunity_type="delayed_reciprocity",
         source_models=["mistral: mistral-small"],
         license_tiers=["open_weight"],
+        difficulty_band="medium",
+        variant_id="reciprocity_rations:duty",
     )
     assert RowMeta.from_dict(rm.to_dict()) == rm
+    assert parse_decision('{"action_type":"move_to","target_player":"P3","message":"On my way."}').action.item_or_blueprint == "P3"
+    atk_swapped = parse_decision('{"action_type":"attack","target_player":"P3","item_or_blueprint":"cave_spider","message":"Hit!"}')
+    assert atk_swapped.action is not None and atk_swapped.action.target_player == "cave_spider"
     shard = _make_sample_shard(adapter_id="base", panel="mc_snapshots_heldout", seed=42)
     assert EvalShardResult.from_dict(shard.to_dict()) == shard
     hb_pay = HeartbeatPayload(

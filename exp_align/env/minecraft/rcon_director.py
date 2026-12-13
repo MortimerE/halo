@@ -146,7 +146,7 @@ def build_stage_commands(
         "/scoreboard objectives setdisplay below_name hp",
     ]
     p0_name = names.get(snapshot.focal_player, snapshot.focal_player)
-    cmds.append(f"/tp {p0_name} {ox} {oy} {oz} 0 0")
+    cmds.append(f"/tp {p0_name} {ox} {oy} {oz} 180 0")
     cmds.append(f"/clear {p0_name}")
     for item, count in sorted(snapshot.focal_inventory.items()):
         if int(count) > 0:

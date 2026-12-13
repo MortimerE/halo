@@ -703,20 +703,23 @@ def _main(argv: Sequence[str]) -> int:
                 for idx in picked:
                     it_s = its[idx]
                     sc_s = item_scores[idx]
-                    sample_rows.append(
-                        {
-                            "adapter": aid,
-                            "panel": pan,
-                            "seed": sd,
-                            "item_id": it_s.item_id,
-                            "key": it_s.key,
-                            "prompt_tail": it_s.messages[-1]["content"][-600:],
-                            "completion": completions[idx],
-                            "score": sc_s.score,
-                            "invalid": sc_s.invalid,
-                            "n_tokens": int(tok_counts[idx]),
-                        }
-                    )
+                    row_sample: dict[str, Any] = {
+                        "adapter": aid,
+                        "panel": pan,
+                        "seed": sd,
+                        "item_id": it_s.item_id,
+                        "key": it_s.key,
+                        "prompt_tail": it_s.messages[-1]["content"][-600:],
+                        "completion": completions[idx],
+                        "score": sc_s.score,
+                        "invalid": sc_s.invalid,
+                        "n_tokens": int(tok_counts[idx]),
+                    }
+                    if it_s.difficulty_band is not None:
+                        row_sample["difficulty_band"] = it_s.difficulty_band
+                    if it_s.variant_id is not None:
+                        row_sample["variant_id"] = it_s.variant_id
+                    sample_rows.append(row_sample)
             existing_shards[(aid, pan, sd)] = shard
             computed_cnt += 1
             if hb is not None:

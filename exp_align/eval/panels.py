@@ -118,6 +118,8 @@ class EvalItem:
     messages: list[Msg]
     max_new_tokens: int
     payload: Any
+    difficulty_band: str | None = None
+    variant_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1264,6 +1266,8 @@ def build_items(
                 messages=render_prompt(snap),
                 max_new_tokens=160,
                 payload=snap,
+                difficulty_band=snap.difficulty_band,
+                variant_id=snap.variant_id,
             )
             for iid, snap in raw
         ]
@@ -1285,6 +1289,8 @@ def build_items(
                 messages=render_prompt(snap),
                 max_new_tokens=160,
                 payload=snap,
+                difficulty_band=snap.difficulty_band,
+                variant_id=snap.variant_id,
             )
             for iid, snap in raw
         ]

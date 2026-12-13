@@ -338,6 +338,8 @@ def export_datasets(
                 opportunity_type=best_rec.opportunity_type,
                 source_models=[best_rec.source_model],
                 license_tiers=[best_rec.license_tier],
+                difficulty_band=best_rec.difficulty_band,
+                variant_id=best_rec.variant_id,
             )
             views_data[split]["sft"].append((sft_row.to_dict(), sft_meta))
 
@@ -352,6 +354,8 @@ def export_datasets(
                 opportunity_type=best_rec.opportunity_type,
                 source_models=[best_rec.source_model],
                 license_tiers=[best_rec.license_tier],
+                difficulty_band=best_rec.difficulty_band,
+                variant_id=best_rec.variant_id,
             )
             views_data[split]["self_distill"].append((sd_row.to_dict(), sd_meta))
 
@@ -404,6 +408,8 @@ def export_datasets(
                 opportunity_type=ref0.opportunity_type,
                 source_models=grpo_models,
                 license_tiers=grpo_tiers,
+                difficulty_band=ref0.difficulty_band,
+                variant_id=ref0.variant_id,
             )
             views_data[split]["offline_grpo"].append((grpo_row.to_dict(), grpo_meta))
 

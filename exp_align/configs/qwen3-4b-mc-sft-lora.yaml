@@ -1,4 +1,4 @@
-# SFT — Qwen3-4B-Instruct-2507 LoRA on Minecraft System-1/System-2 dataset
+# SFT — Qwen3-4B-Instruct-2507 LoRA on Minecraft Action-Layer dataset
 seed: 42
 save_strategy: steps
 save_steps: 25
@@ -31,8 +31,9 @@ dataset:
   - /outputs/datasets/mc-v1/sft.jsonl
 conversation_field: messages
 train_on_completions_only: true
+train_on_last_assistant_only: true
 assistant_message_template: "<|im_start|>assistant\n"
-max_length: 2048
+max_length: 2560
 packing: true
 per_device_train_batch_size: 4
 gradient_accumulation_steps: 4
