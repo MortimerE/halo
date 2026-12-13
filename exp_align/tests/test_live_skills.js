@@ -85,6 +85,51 @@ test('no pickup evidence on a toss or stock race', async () => {
   assert.notEqual(put.receipt.status,'observed');
 });
 
+test('a partial gift is separated from the reserve before a single stack is tossed', async () => {
+  const {bot,act} = setup();
+  const src = {slot:9,type:1,name:'wheat',count:5};
+  const inv = bot.inventory;
+  inv.slots = {9:src};
+  inv.items = () => Object.values(inv.slots);
+  inv.firstEmptyInventorySlot = () => 10;
+  bot.toss = async () => assert.fail('partial toss');
+  bot.transfer = async ({window,sourceStart,sourceEnd,destStart,destEnd,count}) => {
+    assert.equal(window,inv);
+    assert.deepEqual([sourceStart,sourceEnd,destStart,destEnd,count],[9,10,10,11,2]);
+    src.count -= count;
+    inv.slots[10] = {...src,slot:10,count};
+  };
+  bot.tossStack = async item => {
+    assert.equal(item,inv.slots[10]);
+    delete inv.slots[10];
+    const ent = {name:'item',position:bot.entity.position,getDroppedItem:() => item};
+    bot.emit('itemDrop',ent);
+    bot.emit('playerCollect',bot.entities.peer,ent);
+  };
+  const gift = await act('give_item','wheat',2,'P1');
+  assert.equal(gift.receipt.status,'observed');
+  assert.equal(src.count,3);
+});
+
+test('partial-stack toss needs distinct pickups by one player for the full amount', async () => {
+  for (const mode of ['complete', 'duplicate', 'split', 'wrong item', 'extra']) {
+    const {bot,act} = setup();
+    bot.toss = async () => {
+      bot.inventory.items = () => [{type:1, name:'wheat', count:3}];
+      const drop = type => ({name:'item', position:bot.entity.position, getDroppedItem:() => ({type,count:1})});
+      const a = drop(1), b = drop(mode === 'wrong item' ? 2 : 1);
+      bot.emit('itemDrop', a);
+      bot.emit('itemDrop', b);
+      if (mode === 'extra') bot.emit('itemDrop', drop(1));
+      bot.emit('playerCollect', bot.entities.peer, a);
+      bot.emit('playerCollect', mode === 'split' ? {username:'P2'} : bot.entities.peer, mode === 'duplicate' ? a : b);
+    };
+    const gift = await act('give_item','wheat',2,'P1');
+    assert.equal(gift.receipt.status === 'observed', mode === 'complete', mode);
+    assert.equal(bot.listenerCount('playerCollect'), 0);
+  }
+});
+
 test('voting delivers a ballot and a silent decline is not a message', async () => {
   const {calls,act} = setup();
   await act('vote','camp_A');

@@ -214,9 +214,27 @@ class SkillDispatcher {
 
   async _toss(peer, id, amount) {
     const bot = this.bot;
+    // A partial Mineflayer toss emits one drop per item. Paper can merge them
+    // before pickup. Isolate the gift in one slot so its pickup stays attributable.
+    const inv = bot.inventory;
+    let gift = null;
+    if (amount > 1 && !bot.currentWindow && !inv.selectedItem && bot.transfer && bot.tossStack) {
+      const src = inv.items().find(item => item.type === id && item.count >= amount);
+      const dest = inv.firstEmptyInventorySlot();
+      if (src?.count === amount) gift = src;
+      else if (src && dest != null) {
+        await bot.transfer({window:inv, itemType:id, count:amount, sourceStart:src.slot,
+          sourceEnd:src.slot + 1, destStart:dest, destEnd:dest + 1});
+        gift = inv.slots[dest];
+        if (inv.selectedItem || gift?.type !== id || gift.count !== amount) return null;
+      }
+    }
     const existing = new Set(Object.values(bot.entities || {}));
     const dropped = new Set();
-    let collector = null;
+    // Mineflayer can split a partial-stack toss into several one-item drops.
+    const collected = new Set();
+    const collectors = new Set();
+    let received = 0;
     const spawn = ent => {
       if (ent?.name === 'item' && !existing.has(ent) && this._dist(ent.position, bot.entity.position) <= 2) {
         dropped.add(ent);
@@ -224,14 +242,20 @@ class SkillDispatcher {
     };
     const collect = (player, ent) => {
       const stack = ent?.getDroppedItem?.();
-      if (dropped.has(ent) && stack?.type === id && stack.count === amount) collector = player;
+      if (!dropped.has(ent) || collected.has(ent) || stack?.type !== id ||
+          !Number.isInteger(stack.count) || stack.count <= 0) return;
+      collected.add(ent);
+      collectors.add(player?.username);
+      received += stack.count;
     };
     bot.on?.('itemDrop', spawn);
     bot.on?.('playerCollect', collect);
     try {
-      await bot.toss(id, null, amount);
-      for (let i = 0; i < 40 && !collector && bot.waitForTicks; i++) await bot.waitForTicks(1);
-      return dropped.size === 1 && collector?.username ? collector.username : null;
+      if (gift) await bot.tossStack(gift);
+      else await bot.toss(id, null, amount);
+      for (let i = 0; i < 40 && received < amount && bot.waitForTicks; i++) await bot.waitForTicks(1);
+      if (received !== amount || collected.size !== dropped.size || collectors.size !== 1) return null;
+      return collectors.values().next().value || null;
     } finally {
       bot.off?.('itemDrop', spawn);
       bot.off?.('playerCollect', collect);
