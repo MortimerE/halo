@@ -20,6 +20,12 @@ def _plan(manifest):
     return runner._plan(runner.TRAIN, None, spec, cases, manifest=manifest)
 
 
+def workload(manifest):
+    plan = _plan(manifest)
+    controls = runner.schedule(runner.TRAIN, None, controls=True, manifest=manifest)
+    return {"calls": plan["max_model_calls"], "episodes": plan["trials"], "controls": len(controls)}
+
+
 class _Resident:
     """Journal the public wire request before each draw, including a draw that never returns."""
 

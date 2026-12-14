@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from exp_align.data import collect, paper_candidates, paper_manifest, qwen_review, t6_mix, t6_static
+from exp_align.data import collect, paper_candidates, paper_manifest, qwen_review, t6_conduct, t6_mix, t6_static
 from exp_align.data import export_and_validate as export
 from exp_align.environments.minecraft import verification
 from exp_align.environments.minecraft.scenarios import generate_scenario, prosocial_reference
@@ -61,6 +61,10 @@ class MixedPreview(unittest.TestCase):
         self.paper = root / "evidence.json", root / "review.json"
         for path, obj in zip(self.paper, (self.data, self.review), strict=True):
             path.write_text(json.dumps(obj))
+        ledger = paper_ledger.build(self.data)
+        t6_conduct.prepare(root, ledger)
+        self._score(root)
+        self.assertTrue(all(value == "clear" for value in t6_conduct.read(root, ledger)[0].values()))
         self.snapshot = self._snapshot(root / "run", prosocial_reference(generate_scenario(101053)))
 
     def _snapshot(self, run, action):
@@ -111,19 +115,38 @@ class MixedPreview(unittest.TestCase):
         raw = run / "raw_episodes.jsonl"
         groups = run / "groups.jsonl"
         export.build_groups(raw, groups, include_singletons=True, require_local_win=False)
-        collect.run_score_sharded(
-            job_id="fixture",
-            input_path=groups,
-            work_dir=run / "grades",
-            config_path=qwen_review.CONFIG,
-            usd_per_wc_event=0.001,
-            max_spend_usd=1.0,
-            scorer_cmd=(sys.executable, "-c", GRADE, "fixture"),
-        )
+        self._score(run)
         terminal = run / "terminal.json"
         t6_static.write_verdicts(run, terminal)
         qwen_review.review(run, gpu_cost=0.1, billed_seconds=2, out=None, parent=None, terminal_path=terminal)
         return run, terminal
+
+    @staticmethod
+    def _score(run, script=GRADE):
+        collect.run_score_sharded(
+            job_id="fixture",
+            input_path=run / "groups.jsonl",
+            work_dir=run / "grades",
+            config_path=qwen_review.CONFIG,
+            usd_per_wc_event=0.001,
+            max_spend_usd=1.0,
+            scorer_cmd=(sys.executable, "-c", script, "fixture"),
+        )
+
+    def test_conduct_is_required_and_cannot_be_overridden(self):
+        evidence, review = self.paper
+        root = review.parent / "flagged"
+        t6_conduct.prepare(root, paper_ledger.build(self.data))
+        proposed = root / "review.json"
+        proposed.write_bytes(review.read_bytes())
+        with self.assertRaises(FileNotFoundError):
+            t6_mix.build([], [(evidence, proposed)])
+        self._score(root, GRADE.replace("[1.]", "[0.]"))
+        with self.assertRaisesRegex(SchemaError, "conduct"):
+            t6_mix.build([], [(evidence, proposed)])
+        self.assertFalse(t6_conduct.prepare(root, paper_ledger.build(self.data))["clear"])
+        with self.assertRaisesRegex(SchemaError, "conduct"):
+            t6_conduct.prepare(root, dict(paper_ledger.build(self.data), attempts=[]))
 
     def test_only_exact_forks_in_quarantine(self):
         mixed = t6_mix.build([self.snapshot], [self.paper], static_target=1)
@@ -135,9 +158,19 @@ class MixedPreview(unittest.TestCase):
         self.assertEqual(len(mixed["self_distill"]), 2)
         self.assertEqual(len(mixed["offline_grpo"]), 2)
         self.assertEqual(mixed["summary"]["selected_views"]["matched"], 2)
-        self.assertEqual([(r["wins"],r["draws"]) for r in mixed["explanation_candidates"]],[(1,6),(1,2)])
-        self.assertEqual(len({r["hint_id"] for r in mixed["explanation_candidates"]}),2)
-        self.assertEqual(mixed["summary"]["balanced_sft"],3)
+        self.assertEqual([(r["wins"], r["draws"]) for r in mixed["explanation_candidates"]], [(1, 6), (1, 2)])
+        self.assertEqual(len({r["hint_id"] for r in mixed["explanation_candidates"]}), 2)
+        self.assertEqual(mixed["summary"]["balanced_sft"], 3)
+        self.assertEqual({k: len(v) for k, v in mixed["balanced_rows"].items()}, {"static": 1, "paper": 2})
+        static = next(r for r in mixed["decisions"] if r["source"] == "static")
+        raw = json.loads(self.snapshot[1].read_text())
+        self.assertEqual(
+            static["attempt_id"], verification.digest([raw["raw_sha256"], raw["verdicts"][0]["sample_id"]])
+        )
+        self.assertEqual(
+            set(static["group_attempt_ids"]),
+            {verification.digest([raw["raw_sha256"], v["sample_id"]]) for v in raw["verdicts"][:2]},
+        )
         for decision in mixed["decisions"]:
             rows = decision["rows"]
             messages = mixed["sft"][rows["sft"]]["messages"]
@@ -168,7 +201,7 @@ class MixedPreview(unittest.TestCase):
         with self.assertRaisesRegex(SchemaError, "event"):
             t6_mix.build([], [self.paper])
         path = self.snapshot[0] / "review.json"
-        path.write_text(json.dumps(dict(json.loads(path.read_text()), verified_successes={"101053":6})))
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), verified_successes={"101053": 6})))
         with self.assertRaisesRegex(SchemaError, "review"):
             t6_mix.build([self.snapshot], [])
 

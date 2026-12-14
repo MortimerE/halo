@@ -38,13 +38,20 @@ def resolve(manifest):
     pairs = []
     for row in rows:
         seed = row["seed"]
-        if digest(row) not in witness or seed not in paper_roots.WINDOW or seed in paper_roots.STUDY | paper_roots.SCRIPTED:
+        if (
+            digest(row) not in witness
+            or seed not in paper_roots.WINDOW
+            or seed in paper_roots.STUDY | paper_roots.SCRIPTED
+        ):
             raise SchemaError("Unreviewed or reserved training root")
         if row["source"] == paper_variants.VERSION:
             pair = _variants()[seed]
         elif row["source"] == "paper-reversals-v4":
             original = [dv.contract(row["family"], seed, side) for side in paper_variants.SIDES]
-            pair = tuple(replace(c, board=paper_roots.public_board(c.kind, c.board, c.item, c.initial["chest"])) for c in original)
+            pair = tuple(
+                replace(c, board=paper_roots.public_board(c.kind, c.board, c.item, c.initial["chest"]))
+                for c in original
+            )
         else:
             raise SchemaError("Unsupported training source")
         for c in pair:
@@ -71,7 +78,7 @@ def shards(path, proposal_digest, start, count, workers):
     ordered = sorted(rows, key=lambda r: (r["order"] or len(rows), digest([42, r["seed"]])))
     if [r["seed"] for r in ordered[:5]] != [seed for seed, _ in paper_roots.PILOT]:
         raise SchemaError("Unexpected pilot prefix")
-    selected = ordered[start:start+count]
+    selected = ordered[start : start + count]
     result = [subset(selected[i::workers], witness) for i in range(workers)]
     for manifest in result:
         resolve(manifest)

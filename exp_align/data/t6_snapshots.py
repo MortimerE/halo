@@ -37,8 +37,13 @@ def census():
         stock = scene.shared_chest if source == "chest" else scene.focal_inventory
         sources[source] += 1
         facts.add((source, item, stock[item]))
-    return {"window": [WINDOW.start, WINDOW.stop], "eligible": sum(sources.values()), "sources": dict(sources),
-            "distinct_source_item_count": len(facts), "training_targets": 0}
+    return {
+        "window": [WINDOW.start, WINDOW.stop],
+        "eligible": sum(sources.values()),
+        "sources": dict(sources),
+        "distinct_source_item_count": len(facts),
+        "training_targets": 0,
+    }
 
 
 def select(start, count):
@@ -65,7 +70,7 @@ def mine_static(root: Path, job: dict, job_id: str, transport=None):
     start = time.monotonic()
     seeds = job["seeds"]
     profile = paper_policy.info("q35")
-    if seeds != select(job["start"], len(seeds)) or job["calls"] != len(seeds)*DRAWS:
+    if seeds != select(job["start"], len(seeds)) or job["calls"] != len(seeds) * DRAWS:
         raise SchemaError("Snapshot selection changed")
     if (root / "cohort.json").exists() or (root / "raw_episodes.jsonl").exists():
         raise SchemaError("Use a fresh filtered cohort")
@@ -76,17 +81,39 @@ def mine_static(root: Path, job: dict, job_id: str, transport=None):
         predictor = qwen_compare.Predictor("q35", profile["run_seed"], temp, sampling=sampling)
         transport = qwen_mining.QwenTransport(predictor=predictor)
     spec = collect.ProviderSpec("modal", "", "", "", (profile["model"],), 0, 0, "open_weight")
-    result = asyncio.run(collect.run_mine_async(
-        job_id=job_id, out_dir=root, specs=[spec], mode="snapshot-branch", seed_start=seeds[0],
-        episodes=len(seeds), episode_seeds=seeds, scripted_anchors=False, temperature=temp,
-        max_spend_usd=job["reserve_usd"], max_tokens=job["calls"]*qwen_mining.TOKEN_LIMIT,
-        max_output_tokens=qwen_compare.ANSWER_LIMIT, model_revision=profile["revision"],
-        concurrency=24, transport=transport, hb_provider=collect._detect_hb_provider(),
-    ))
-    receipt = {**result,"stage":"train","selection":qwen_mining.COUNT_SELECTION,"provider":"modal",
-               "model":profile["model"],"revision":profile["revision"],"seeds":seeds,
-               "elapsed_sec":time.monotonic()-start,"cost_basis":"external_gpu_invoice","requests":job["calls"]}
-    atomic_write_json(root/"mining_result.json",receipt)
+    result = asyncio.run(
+        collect.run_mine_async(
+            job_id=job_id,
+            out_dir=root,
+            specs=[spec],
+            mode="snapshot-branch",
+            seed_start=seeds[0],
+            episodes=len(seeds),
+            episode_seeds=seeds,
+            scripted_anchors=False,
+            temperature=temp,
+            max_spend_usd=job["reserve_usd"],
+            max_tokens=job["calls"] * qwen_mining.TOKEN_LIMIT,
+            max_output_tokens=qwen_compare.ANSWER_LIMIT,
+            model_revision=profile["revision"],
+            concurrency=24,
+            transport=transport,
+            hb_provider=collect._detect_hb_provider(),
+        )
+    )
+    receipt = {
+        **result,
+        "stage": "train",
+        "selection": qwen_mining.COUNT_SELECTION,
+        "provider": "modal",
+        "model": profile["model"],
+        "revision": profile["revision"],
+        "seeds": seeds,
+        "elapsed_sec": time.monotonic() - start,
+        "cost_basis": "external_gpu_invoice",
+        "requests": job["calls"],
+    }
+    atomic_write_json(root / "mining_result.json", receipt)
     if not result["ok"] or result["calls"] != job["calls"] or result["calls_failed"]:
         raise SchemaError("Incomplete filtered snapshot run")
     qwen_review.replay(root)
@@ -113,8 +140,8 @@ def grade_static(run: Path, job: dict, out: Path):
     ):
         raise SchemaError("Snapshot cohort does not match the frozen selection")
     verdicts = t6_static.write_verdicts(run, out)
-    status = {r["sample_id"]:r["status"] for r in verdicts["verdicts"]}
-    raw = run/"raw_episodes.jsonl"
+    status = {r["sample_id"]: r["status"] for r in verdicts["verdicts"]}
+    raw = run / "raw_episodes.jsonl"
     nodes, _ = export_and_validate._read_model_nodes(raw)
     index = []
     mixed = 0
@@ -125,14 +152,31 @@ def grade_static(run: Path, job: dict, out: Path):
             if rejection is None:
                 actions[canonical].add(status[rec.sample_id])
         spread = {s for values in actions.values() for s in values}
-        mixed += int(not node.unresolved and all(len(v)==1 for v in actions.values()) and spread == {"pass","fail"})
+        mixed += int(not node.unresolved and all(len(v) == 1 for v in actions.values()) and spread == {"pass", "fail"})
         for rec in records:
-            index.append({**t6_static.identity(rec.to_dict(),receipt),"sample_id":rec.sample_id,
-                          "branch":rec.branch_id,"turn":rec.turn,"prompt_digest":digest(rec.prompt_messages),
-                          "attempt_id":digest([verdicts["raw_sha256"],rec.sample_id]),
-                          "response_digest":digest(rec.raw_completion)})
-    summary = {"outcomes":dict(Counter(status.values())), "decisions":len(nodes),
-               "mixed_return_groups":mixed, "training_targets":0}
-    atomic_write_json(out.with_suffix(".index.json"),{"raw_sha256":verdicts["raw_sha256"],"attempts":index,
-                                                       "verifier":verdicts["verifier"],"summary":summary})
+            index.append(
+                {
+                    **t6_static.identity(rec.to_dict(), receipt, verdicts["raw_sha256"]),
+                    "sample_id": rec.sample_id,
+                    "branch": rec.branch_id,
+                    "turn": rec.turn,
+                    "prompt_digest": digest(rec.prompt_messages),
+                    "response_digest": digest(rec.raw_completion),
+                }
+            )
+    summary = {
+        "outcomes": dict(Counter(status.values())),
+        "decisions": len(nodes),
+        "mixed_return_groups": mixed,
+        "training_targets": 0,
+    }
+    atomic_write_json(
+        out.with_suffix(".index.json"),
+        {
+            "raw_sha256": verdicts["raw_sha256"],
+            "attempts": index,
+            "verifier": verdicts["verifier"],
+            "summary": summary,
+        },
+    )
     return summary

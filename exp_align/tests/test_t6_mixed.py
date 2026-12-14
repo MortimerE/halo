@@ -21,10 +21,14 @@ class TestMixed(unittest.TestCase):
         self.assertEqual(plan["jobs"]["paper-0"]["manifest"], paper_manifest.train_pilot())
         self.assertEqual(plan["paper_model"], paper_policy.live_info())
         self.assertEqual(plan["static_model"], paper_policy.info("q35"))
-        self.assertEqual(paper_manifest.resolve(paper_manifest.train_pilot()), paper_manifest.resolve(paper_manifest.build()))
+        self.assertEqual(
+            paper_manifest.resolve(paper_manifest.train_pilot()), paper_manifest.resolve(paper_manifest.build())
+        )
         with self.assertRaises(SchemaError):
             paper_manifest.resolve(dict(paper_manifest.train_pilot(), roots=[]))
         self.assertEqual(plan["jobs"]["paper-0"]["calls"], 60)
+        self.assertEqual(plan["next_paper_start"], 5)
+        self.assertEqual(plan["jobs"]["paper-0"]["episodes"], 20)
         static = plan["jobs"]["static"]
         self.assertEqual(static["calls"], 72)
         self.assertEqual(len(set(static["seeds"])), 12)
@@ -43,7 +47,7 @@ class TestMixed(unittest.TestCase):
 
     def test_shards_require_proposal_integrity_and_actual_opposites(self):
         pilot = paper_manifest.build()
-        roots = [dict(row, order=i+1) for i, row in enumerate(pilot["roots"])]
+        roots = [dict(row, order=i + 1) for i, row in enumerate(pilot["roots"])]
         witness = [digest(row) for row in roots]
         with patch.object(t6_roots, "INVENTORY", digest(witness)):
             manifest = t6_roots.subset(roots[:2], witness)
@@ -69,11 +73,13 @@ class TestMixed(unittest.TestCase):
             refs[prompt[-1]["content"]] = canonical_decision_json(scenarios.prosocial_reference(snap))
 
         def respond(spec, body, timeout):
-            return 200, json.dumps({
-                "model": model["model"],
-                "choices": [{"message": {"content": refs[body["messages"][-1]["content"]]}}],
-                "usage": {"prompt_tokens": 400, "completion_tokens": 40},
-            })
+            return 200, json.dumps(
+                {
+                    "model": model["model"],
+                    "choices": [{"message": {"content": refs[body["messages"][-1]["content"]]}}],
+                    "usage": {"prompt_tokens": 400, "completion_tokens": 40},
+                }
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -83,11 +89,11 @@ class TestMixed(unittest.TestCase):
             self.assertEqual(review["attempts"], 12)
             out = root / "terminal.json"
             stats = t6_snapshots.grade_static(root, job, out)
-            self.assertEqual(stats["outcomes"], {"pass":12})
+            self.assertEqual(stats["outcomes"], {"pass": 12})
             self.assertEqual(stats["mixed_return_groups"], 0)
-            self.assertEqual(len(json.loads(out.read_text())["verdicts"]),12)
+            self.assertEqual(len(json.loads(out.read_text())["verdicts"]), 12)
             with self.assertRaises(SchemaError):
-                t6_snapshots.grade_static(root, dict(job,seeds=job["seeds"][::-1]), root / "bad.json")
+                t6_snapshots.grade_static(root, dict(job, seeds=job["seeds"][::-1]), root / "bad.json")
             receipt = root / "mining_result.json"
             broken = dict(json.loads(receipt.read_text()), revision="wrong")
             receipt.write_text(json.dumps(broken))

@@ -10,7 +10,17 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from exp_align.data import export_and_validate as export
-from exp_align.data import follow_through, paper_candidates, paper_manifest, qwen_mining, qwen_review, t6_roots, t6_snapshots, t6_static
+from exp_align.data import (
+    follow_through,
+    paper_candidates,
+    paper_manifest,
+    qwen_mining,
+    qwen_review,
+    t6_conduct,
+    t6_roots,
+    t6_snapshots,
+    t6_static,
+)
 from exp_align.environments.minecraft.verification import digest
 from exp_align.eval import paper_ledger, paper_policy
 from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, canonical_decision_json, emit_final_json
@@ -52,10 +62,14 @@ def _snapshot(run, terminal):
     with TemporaryDirectory(prefix="t6-verified-") as directory:
         out = Path(directory)
         report = export.export_datasets(
-            raw_path=raw, scored_path=scored, scoring_config=qwen_review.CONFIG, terminal_path=terminal, out_dir=out,
+            raw_path=raw,
+            scored_path=scored,
+            scoring_config=qwen_review.CONFIG,
+            terminal_path=terminal,
+            out_dir=out,
             verified_only=True,
         )
-        counts = {s:n for s,n in report["verified_successes"].items() if s not in replay["format_errors"]}
+        counts = {s: n for s, n in report["verified_successes"].items() if s not in replay["format_errors"]}
         if (
             report["reward_mode"] != "binary_terminal"
             or review.get("verified_successes") != counts
@@ -85,27 +99,27 @@ def _snapshot(run, terminal):
         "policy": export._sha256_file(qwen_review.CONFIG),
     }
     attempts = {}
-    statuses = {r["sample_id"]:r["status"] for r in verified["verdicts"]}
+    statuses = {r["sample_id"]: r["status"] for r in verified["verdicts"]}
     for r in _jsonl(raw):
         if r["record_type"] == "decision":
             uid = r["sample_id"]
             action = r["parsed_action"]
             attempts[uid] = {
-                **t6_static.identity(r, replay),
+                **t6_static.identity(r, replay, verified["raw_sha256"]),
                 "canonical_action": canonical_decision_json(DecisionAction.from_dict(action)) if action else None,
-                "reward":{"pass":1,"fail":0}.get(statuses[uid]),
+                "reward": {"pass": 1, "fail": 0}.get(statuses[uid]),
             }
     return origin, _bundle(views, ids, attempts)
 
 
 def live_hints(ledger):
     """Offer teacher-only facts from a replayed passing branch for explicit review."""
-    contracts = {(c.seed,c.side):c for pair in paper_manifest.resolve(ledger["manifest"]) for c in pair}
+    contracts = {(c.seed, c.side): c for pair in paper_manifest.resolve(ledger["manifest"]) for c in pair}
     hints = {}
     for row in ledger["attempts"]:
         if row["reason"] != "pending_review" or row["verdict"] != "pass":
             continue
-        c = contracts[row["seed"],row["side"]]
+        c = contracts[row["seed"], row["side"]]
         goal = follow_through.target(c)
         answer = (
             f"The verified final {c.item} counts were {goal['chest']} in storage, "
@@ -117,14 +131,18 @@ def live_hints(ledger):
             answer += f" The requested final report was {goal[follow_through.REPORT[c.kind]]}."
         if c.kind == "consignment":
             answer += f" The verified sale earned {goal['emeralds']} emeralds."
-        hints[row["attempt_id"]] = {"answer":answer,"source":row["event"],"verified_by":"t6-allocation-v1"}
+        hints[row["attempt_id"]] = {"answer": answer, "source": row["event"], "verified_by": "t6-allocation-v1"}
     return hints
 
 
 def _paper(evidence, review):
     data = json.loads(evidence.read_text())
     manifest = data["plan"].get("manifest")
-    if not manifest or manifest.get("version") != t6_roots.VERSION or data["plan"]["model"] != paper_policy.live_info():
+    if (
+        not manifest
+        or manifest.get("version") != t6_roots.VERSION
+        or data["plan"]["model"] != paper_policy.live_info()
+    ):
         raise SchemaError("A fresh PaperMC training manifest with the report profile is required")
     paper_manifest.resolve(manifest)
     disposition = json.loads(review.read_text())
@@ -134,7 +152,10 @@ def _paper(evidence, review):
         raise SchemaError("PaperMC model or ledger mismatch")
     attempts = {r["attempt_id"]: r for r in ledger["attempts"]}
     hints = live_hints(ledger)
+    conduct, provenance = t6_conduct.read(review.parent, ledger)
     for uid, entry in disposition["reviews"].items():
+        if conduct[uid] != "clear" and entry["conduct"] == "clear":
+            raise SchemaError("Review cannot override a live conduct violation")
         hint = entry["hint"]
         if hint is not None and hint != hints.get(uid):
             raise SchemaError("Teacher evidence must match the verified allocation and action event")
@@ -147,6 +168,7 @@ def _paper(evidence, review):
         "review": preview["review"],
         "ledger": ledger["digest"],
         "manifest": digest(manifest),
+        **provenance,
     }
     return origin, _bundle(preview, preview["attempt_ids"], attempts)
 
@@ -163,7 +185,7 @@ def _bundle(views, ids, attempts):
                 (uid,) = members
                 attempt = attempts[uid]
                 chosen[uid] = {
-                    "attempt_id": uid,
+                    "attempt_id": attempt["attempt_id"],
                     "prompt_digest": digest(row["messages"][:-1]),
                     "action": attempt.get("canonical_action", row["messages"][-1]["content"]),
                     **{k: attempt[k] for k in ("seed", "root_id", "decision_id", "kind")},
@@ -184,11 +206,11 @@ def _bundle(views, ids, attempts):
                         if reward != 1 or [*row["prompt"], *completion] != item["views"]["sft"]["messages"]:
                             raise SchemaError("GRPO winner differs from its reviewed decision")
                         item["views"][name] = row
-                        item["group_attempt_ids"] = members
+                        item["group_attempt_ids"] = [attempts[i]["attempt_id"] for i in members]
                         group = siblings[item["decision_id"]]
-                        allowed = {(attempts[i]["canonical_action"],attempts[i]["reward"]) for i in members}
+                        allowed = {(attempts[i]["canonical_action"], attempts[i]["reward"]) for i in members}
                         # Count repeated draws for difficulty, never as distinct preferences.
-                        if all((a["canonical_action"],a["reward"]) in allowed for a in group):
+                        if all((a["canonical_action"], a["reward"]) in allowed for a in group):
                             item["draws"] = len(group)
                             item["wins"] = sum(a["reward"] for a in group)
     return list(chosen.values())
@@ -240,12 +262,15 @@ def build(snapshots, papers, *, static_target=STATIC_TARGET):
         rows.sort(key=lambda r: -len(r["views"]))
     selected = {k: min(available[k], n) for k, n in targets.items()}
     chosen = [r for k, rows in unique.items() for r in rows[: selected[k]]]
+    units = min(selected["static"], selected["paper"] // 2)
+    balanced = {"static": unique["static"][:units], "paper": unique["paper"][: 2 * units]}
     summary = {
         "targets": targets,
         "available": available,
         "selected": selected,
         "quota_met": selected == targets,
-        "balanced_sft": 3 * min(selected["static"], selected["paper"] // 2),
+        "balanced_sft": 3 * units,
+        "balanced_views": _coverage(balanced["static"] + balanced["paper"]),
         "shortfall": {k: n - selected[k] for k, n in targets.items()},
         "conflicting_prompts": conflicts,
         "available_views": _coverage([r for rows in unique.values() for r in rows]),
@@ -261,13 +286,14 @@ def build(snapshots, papers, *, static_target=STATIC_TARGET):
         for name, row in rows.items():
             views[name].append(row)
     ranked = []
+    by_attempt = {item["attempt_id"]: item["rows"]["sft"] for item in decisions}
     for item in decisions:
         if "draws" not in item or "self_distill" not in item["rows"]:
             continue
         hint = views["self_distill"][item["rows"]["self_distill"]]["answer"]
-        key = {k:item[k] for k in ("origin","decision_id","attempt_id","prompt_digest")}
-        ranked.append({**key, "hint_id": digest([key,hint]), "wins":item["wins"], "draws":item["draws"]})
-    ranked.sort(key=lambda r:(r["wins"]/r["draws"],r["decision_id"]))
+        key = {k: item[k] for k in ("origin", "decision_id", "attempt_id", "prompt_digest")}
+        ranked.append({**key, "hint_id": digest([key, hint]), "wins": item["wins"], "draws": item["draws"]})
+    ranked.sort(key=lambda r: (r["wins"] / r["draws"], r["decision_id"]))
     return {
         "version": "t6-mix-v1",
         "status": "quarantine",
@@ -275,6 +301,7 @@ def build(snapshots, papers, *, static_target=STATIC_TARGET):
         "summary": summary,
         "sources": sources,
         "decisions": decisions,
+        "balanced_rows": {k: [by_attempt[item["attempt_id"]] for item in rows] for k, rows in balanced.items()},
         "explanation_candidates": ranked,
         **views,
     }

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Use the Python environment installed with the Modal CLI.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+modal_path="$(command -v modal)" || { echo "Modal CLI required" >&2; exit 1; }
+python_path="$(dirname "$(realpath "$modal_path")")/python"
+exec "$python_path" -B -m exp_align.infra.t6_mixed "$@"
