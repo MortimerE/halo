@@ -43,8 +43,12 @@ def evidence(c, actions):
 def replay_fixture(requests=None, choose=None):
     play = runner.play
 
-    def fixture(_server, _client, key, c, route, policy):
-        actions = choose(key, c) if choose and policy else runner._script(c, "matched" if policy else route)
+    def fixture(_server, _client, key, c, route, policy, *, opposite=None):
+        actions = (
+            choose(key, c)
+            if choose and policy
+            else runner._script(c, "matched" if policy else route, opposite=opposite)
+        )
         trial = evidence(c, actions)
         views = samples(c, trial)
         arena = Mock(build=trial["build"])
@@ -72,9 +76,13 @@ def replay_fixture(requests=None, choose=None):
             response = http.return_value.getresponse.return_value
             response.status = 200
             response.read.side_effect = [
-                json.dumps(worker_reply(json.dumps(act.to_dict()))).encode() for act in actions
+                json.dumps(
+                    {**worker_reply(json.dumps(act.to_dict())), **{k: policy.info[k] for k in ("model", "revision")}}
+                ).encode()
+                for act in actions
+                if policy
             ]
-            record = play(arena, client, key, c, route, policy)
+            record = play(arena, client, key, c, route, policy, opposite=opposite)
             if policy:
                 assert "rubric" not in str(http.mock_calls)
                 if requests is not None:

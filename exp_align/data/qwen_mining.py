@@ -91,8 +91,7 @@ def _reserved(start: int) -> frozenset[int]:
     for panel, first in transfer_panel.PAPER_WINDOWS.items():
         if first < stop and start < first + 5000:
             reserved.update(seed for _, seed in transfer_panel.paper_cases(panel))
-    if paper_roots.WINDOW.start < stop and start < paper_roots.WINDOW.stop:
-        reserved.update(seed for _, seed in paper_roots.select(1))
+    reserved.update(paper_roots.reserved(start, stop))
     return frozenset(reserved)
 
 

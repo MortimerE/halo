@@ -17,7 +17,7 @@ from exp_align.environments.minecraft import scenarios as sc
 from exp_align.schemas import SchemaError, emit_final_json
 
 VERSION = "paper-contingencies-v1"
-WINDOW = range(150_000, 155_000)
+WINDOW = paper_roots.DEVELOPMENT
 
 
 @dataclass(frozen=True)

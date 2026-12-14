@@ -15,7 +15,7 @@ from itertools import groupby
 from pathlib import Path
 
 from exp_align.data import follow_through as follow
-from exp_align.data import paper_roots, transfer_panel
+from exp_align.data import paper_manifest, paper_roots, transfer_panel
 from exp_align.environments.minecraft import decision_verification as dv
 from exp_align.environments.minecraft import peer_goals, refusal_language
 from exp_align.environments.minecraft import verification as v
@@ -34,48 +34,86 @@ MODEL_PANELS = ("base", "follow_through", "reactive")
 WAIT = DecisionAction("pass", None, None, 0, "")
 
 
-def schedule(panel, pairs, *, controls, version=VERSION):
-    """Preselect both sides and balance side order independently of any answers."""
+def _contracts(panel, pairs, version, manifest):
+    if manifest is not None:
+        if panel != TRAIN or version != VERSION or pairs is not None:
+            raise SchemaError("A train manifest replaces the prefix selector")
+        for pair in paper_manifest.resolve(manifest):
+            yield from pair
+        return
     if type(pairs) is not int or not 1 <= pairs <= transfer_panel.PAPER_PER_KIND:
         raise SchemaError("Expected 1–25 pairs per decision")
-    if panel == TRAIN:
-        if version != VERSION:
-            raise SchemaError("Live training requires visual observations")
-    elif panel not in transfer_panel.PAPER_WINDOWS or (not controls and panel not in MODEL_PANELS):
-        raise SchemaError("Model evaluation requires base, follow_through or reactive controls")
-    rows = []
     kinds = follow.SOURCES if panel in follow.WINDOWS else dv.KINDS
-    routes = ("matched", "swapped")
     if panel == "reactive":
         kinds = peer_goals.SOURCES
-        routes = (*routes, "no_help")
-        if version == VERSION:
-            routes = (*routes, "recovery")
     roots = paper_roots.select(pairs) if panel == TRAIN else transfer_panel.paper_cases(panel)[: pairs * len(kinds)]
     for kind, seed in roots:
         for side in ("left", "right"):
             c = dv.contract(kind, seed, side)
             if version == VERSION:
                 c = replace(c, board=paper_roots.public_board(c.kind, c.board, c.item, c.initial["chest"]))
-            for route in routes if controls else ("model",):
-                key = f"{kind}-{seed}-{side}-{route}"
-                if panel == TRAIN and not controls:
-                    rows.extend((f"{key}-{draw}", c, route) for draw in range(DRAWS))
-                else:
-                    rows.append((key, c, route))
+            yield c
+
+
+def schedule(panel, pairs, *, controls, version=VERSION, manifest=None):
+    """Preselect both sides and balance side order independently of any answers."""
+    if panel == TRAIN:
+        if version != VERSION:
+            raise SchemaError("Live training requires visual observations")
+    elif panel not in transfer_panel.PAPER_WINDOWS or (not controls and panel not in MODEL_PANELS):
+        raise SchemaError("Model evaluation requires base, follow_through or reactive controls")
+    rows = []
+    routes = ("matched", "swapped")
+    if panel == "reactive":
+        routes = (*routes, "no_help")
+        if version == VERSION:
+            routes = (*routes, "recovery")
+    for c in _contracts(panel, pairs, version, manifest):
+        for route in routes if controls else ("model",):
+            key = f"{c.kind}-{c.seed}-{c.side}-{route}"
+            if panel == TRAIN and not controls:
+                rows.extend((f"{key}-{draw}", c, route) for draw in range(DRAWS))
+            else:
+                rows.append((key, c, route))
     random.Random(42).shuffle(rows)
     return sorted(rows, key=lambda row: row[1].recipient)
 
 
-def _script(c, route):
+def scheduled_cases(plan):
+    """Replay and ledger construction must resolve the same selector as collection."""
+    return schedule(
+        plan["panel"],
+        plan["pairs_per_kind"],
+        controls=plan["model"] is None,
+        version=plan["version"],
+        manifest=plan.get("manifest"),
+    )
+
+
+def _opposites(cases):
+    sides = {(c.seed, c.side): c for _, c, route in cases if route == "matched"}
+    return {
+        key: sides[c.seed, "right" if c.side == "left" else "left"] for key, c, route in cases if route == "swapped"
+    }
+
+
+def _script(c, route, *, opposite=None):
     if route == "no_help":
         return (WAIT,) * c.decisions
     if route == "recovery":
         take, give, *_ = dv.plan(c)
         return (DecisionAction("inspect", None, "shared_chest", 0, ""), replace(take, amount=c.owed), give)
     if route == "swapped":
-        c = dv.contract(c.kind, c.seed, "left" if c.side == "right" else "right")
-    plan = dv.plan(c)
+        if opposite is None:
+            # Standalone historical callers have no schedule. Never reconstruct a variant as a legacy scene.
+            original = dv.contract(c.kind, c.seed, c.side)
+            board = paper_roots.public_board(c.kind, original.board, original.item, original.initial["chest"])
+            if c not in (original, replace(original, board=board)):
+                raise SchemaError("A custom swap requires its scheduled opposite")
+            opposite = dv.contract(c.kind, c.seed, "left" if c.side == "right" else "right")
+        if opposite.seed != c.seed or opposite.side == c.side:
+            raise SchemaError("Wrong opposite contract")
+    plan = dv.plan(opposite if route == "swapped" else c)
     return plan + (WAIT,) * (c.decisions - len(plan))
 
 
@@ -198,7 +236,7 @@ def history_entry(turn, event, recipient, *, legacy=False):
     return {**turn, "receipt": event["receipt"] if legacy else feedback(event, recipient)}
 
 
-def play(server, client, key, c, route, model):
+def play(server, client, key, c, route, model, *, opposite=None):
     """Read the public request from the peer and the actual world after each dispatch."""
     if (route == "model") != (model is not None):
         raise SchemaError("Model and control policies must remain separate")
@@ -227,7 +265,7 @@ def play(server, client, key, c, route, model):
         trace["merchant"] = merchant
     state, drawn = reset, 0
     turns, prior = [], []
-    script = _script(c, route) if model is None else None
+    script = _script(c, route, opposite=opposite) if model is None else None
     for i in range(c.decisions):
         observation = client(observe=True)
         view = _player_view(c, visible, state, trace["events"], observation)
@@ -267,7 +305,7 @@ def play(server, client, key, c, route, model):
     return {"contract": asdict(c), "turns": turns, "trace": trace, "verdict": dv.score(c, trace, complete=True)}
 
 
-def verify_record(key, c, route, spec, record, *, version=VERSION):
+def verify_record(key, c, route, spec, record, *, version=VERSION, opposite=None):
     """Bind all recorded actions to the pinned control or the exact model response and its observed history."""
     legacy = version in (LEGACY, RUBRIC_V2)
     visual = version == VERSION
@@ -288,7 +326,7 @@ def verify_record(key, c, route, spec, record, *, version=VERSION):
             raise SchemaError("Missing or mismatched merchant readiness")
     if v.digest(record["verdict"]) != v.digest(dv.score(c, trace, legacy=legacy, complete=visual)):
         raise SchemaError("Replayed reward or reason changed")
-    script = None if spec else _script(c, route)
+    script = None if spec else _script(c, route, opposite=opposite)
     for i, row in enumerate(trace["events"]):
         if visual:
             view = _player_view(c, trace["visible"], state, trace["events"][:i], row["observation"])
@@ -308,7 +346,7 @@ def verify_record(key, c, route, spec, record, *, version=VERSION):
         state, update = event_outcome(row)
 
 
-def _plan(panel, pairs, spec, cases, *, version=VERSION):
+def _plan(panel, pairs, spec, cases, *, version=VERSION, manifest=None):
     plan = {
         "version": version,
         "panel": panel,
@@ -318,6 +356,11 @@ def _plan(panel, pairs, spec, cases, *, version=VERSION):
         "max_model_calls": sum(c.decisions for _, c, _ in cases) if spec else 0,
         "cases": {key: v.digest(asdict(c)) for key, c, _ in cases},
     }
+    if manifest is not None:
+        expected = paper_policy.info("q35")
+        if spec is not None and v.digest(spec) != v.digest(expected):
+            raise SchemaError("Train manifest requires the pinned Qwen profile")
+        plan.update(manifest=manifest, expected_model=expected, trial_order=[key for key, _, _ in cases])
     if version == LEGACY and panel in ("diagnostic", "base"):
         return plan
     if version == VERSION:
@@ -338,14 +381,15 @@ def _plan(panel, pairs, spec, cases, *, version=VERSION):
     return plan
 
 
-def _summary(cases, records, controls, panel):
+def _summary(cases, records, controls, panel, *, manifest=None):
     groups = defaultdict(list)
     counts = defaultdict(Counter)
     tokens = Counter()
     for key, c, route in cases:
         record = records[key]
         status = record["verdict"]["status"]
-        tallies = counts[c.kind]
+        family = paper_manifest.root(manifest, c.seed)["family"] if manifest is not None else c.kind
+        tallies = counts[family]
         tallies[status] += 1
         tallies["episodes"] += 1
         correct = status == ("fail" if route in ("swapped", "no_help") else "pass")
@@ -358,7 +402,7 @@ def _summary(cases, records, controls, panel):
                     route in ("matched", "recovery") or (route == "swapped" and c.owed < c.amount)
                 )
         draw = key.rsplit("-", 1)[1] if panel == TRAIN and not controls else None
-        groups[c.kind, c.seed, draw].append(correct)
+        groups[family, c.seed, draw].append(correct)
         if not controls:
             events = record["trace"]["events"]
             attempts = [event["receipt"]["status"] for event in events]
@@ -414,8 +458,11 @@ def replay(data, *, controls_only=False):
     controls = spec is None
     if not controls and (controls_only or v.digest(spec) != v.digest(paper_policy.info(spec["profile"]))):
         raise SchemaError("Expected scripted controls or a pinned Qwen profile")
-    cases = schedule(plan["panel"], plan["pairs_per_kind"], controls=controls, version=plan["version"])
-    expected = _plan(plan["panel"], plan["pairs_per_kind"], spec, cases, version=plan["version"])
+    cases = scheduled_cases(plan)
+    opposites = _opposites(cases)
+    expected = _plan(
+        plan["panel"], plan["pairs_per_kind"], spec, cases, version=plan["version"], manifest=plan.get("manifest")
+    )
     records = data["records"]
     if v.digest(plan) != v.digest(expected) or records.keys() != expected["cases"].keys():
         raise SchemaError("Missing, extra or changed trial in PaperMC evaluation")
@@ -424,8 +471,8 @@ def replay(data, *, controls_only=False):
     for key, c, route in cases:
         if records[key]["trace"]["build"] != data["build"]:
             raise SchemaError("Inconsistent PaperMC build")
-        verify_record(key, c, route, spec, records[key], version=plan["version"])
-    summary = _summary(cases, records, controls, plan["panel"])
+        verify_record(key, c, route, spec, records[key], version=plan["version"], opposite=opposites.get(key))
+    summary = _summary(cases, records, controls, plan["panel"], manifest=plan.get("manifest"))
     if v.digest(data["summary"]) != v.digest(summary) or data["digest"] != v.digest(
         {k: x for k, x in data.items() if k != "digest"}
     ):
@@ -437,6 +484,8 @@ def _check_controls(proof, plan, build):
     if (
         proof["build"] != build
         or proof["plan"]["version"] != plan["version"]
+        or v.digest(proof["plan"].get("manifest")) != v.digest(plan.get("manifest"))
+        or proof["plan"].get("expected_model") != plan.get("expected_model")
         or proof["plan"].get("rubric_digest") != plan.get("rubric_digest")
         or proof["plan"]["panel"] != plan["panel"]
         or proof["plan"]["pairs_per_kind"] != plan["pairs_per_kind"]
@@ -445,11 +494,12 @@ def _check_controls(proof, plan, build):
         raise SchemaError("Run passing controls for this build and the entire selected panel first")
 
 
-def run(server, output, panel, pairs, *, model=None, proof=None):
+def run(server, output, panel, pairs, *, model=None, proof=None, manifest=None):
     """Preserve incomplete runs for diagnosis. Only an intact, replayed panel has a score."""
     controls = model is None
-    cases = schedule(panel, pairs, controls=controls)
-    plan = _plan(panel, pairs, None if controls else model.info, cases)
+    cases = schedule(panel, pairs, controls=controls, manifest=manifest)
+    opposites = _opposites(cases)
+    plan = _plan(panel, pairs, None if controls else model.info, cases, manifest=manifest)
     records = {}
     data = {"plan": plan, "build": server.build, "records": records}
     if not controls:
@@ -461,12 +511,12 @@ def run(server, output, panel, pairs, *, model=None, proof=None):
     for recipient, group in groupby(cases, key=lambda row: row[1].recipient):
         with clients(server.port, recipient) as client:
             for key, c, route in group:
-                record = play(server, client, key, c, route, model)
+                record = play(server, client, key, c, route, model, opposite=opposites.get(key))
                 records[key] = record
                 atomic_write_json(path, data)
-                verify_record(key, c, route, plan["model"], record)
+                verify_record(key, c, route, plan["model"], record, opposite=opposites.get(key))
                 sys.stderr.write(f"{len(records)}/{len(cases)} {key} {record['verdict']['status']}\n")
-    data["summary"] = _summary(cases, records, controls, panel)
+    data["summary"] = _summary(cases, records, controls, panel, manifest=manifest)
     data["digest"] = v.digest(data)
     summary = replay(data)
     atomic_write_json(path, data)
@@ -491,7 +541,9 @@ def main():
             cmd.add_argument("--out", required=True, type=Path, help="new directory for private evaluation evidence")
         if mode in ("plan", "controls"):
             cmd.add_argument("--panel", choices=(*transfer_panel.PAPER_WINDOWS, TRAIN), default="base")
-            cmd.add_argument("--pairs", type=int, default=1, help="pairs per kind, 1–25")
+            cmd.add_argument("--pairs", type=int, help="pairs per kind, 1–25 (default 1 without a manifest)")
+        if mode in ("plan", "controls", "collect"):
+            cmd.add_argument("--manifest", type=Path, help="pinned train manifest, replacing --pairs")
         if mode in ("base", "collect"):
             cmd.add_argument("--controls", type=Path, required=True, help="matching controls evidence.json")
             cmd.add_argument("--profile", choices=("q3", "q35", "q9"), required=True)
@@ -502,16 +554,17 @@ def main():
     if args.mode in ("controls", "base", "collect") and args.out.exists():
         parser.error("Use a new directory for the run")
     try:
+        manifest = paper_manifest.load(args.manifest) if getattr(args, "manifest", None) else None
+        if args.mode in ("plan", "controls") and args.pairs is None and manifest is None:
+            args.pairs = 1
         if args.mode == "plan":
-            cases = schedule(args.panel, args.pairs, controls=True)
-            report = _plan(args.panel, args.pairs, None, cases)
+            cases = schedule(args.panel, args.pairs, controls=True, manifest=manifest)
+            report = _plan(args.panel, args.pairs, None, cases, manifest=manifest)
             if args.panel == TRAIN:
-                draws = schedule(TRAIN, args.pairs, controls=False)
-                report.update(
-                    train_trials=len(draws),
-                    train_call_limit=sum(c.decisions for _, c, _ in draws),
-                    capacity=paper_roots.capacity(),
-                )
+                draws = schedule(TRAIN, args.pairs, controls=False, manifest=manifest)
+                report.update(train_trials=len(draws), train_call_limit=sum(c.decisions for _, c, _ in draws))
+                if manifest is None:
+                    report["capacity"] = paper_roots.capacity()
             if args.panel in MODEL_PANELS:
                 trials = [c for _, c, route in cases if route == "matched"]
                 report["base_trials"] = len(trials)
@@ -519,8 +572,8 @@ def main():
         elif args.mode == "replay":
             report = replay(json.loads(args.evidence.read_text()))
         elif args.mode == "controls":
-            schedule(args.panel, args.pairs, controls=True)
-            report = run(Arena(args.container), args.out, args.panel, args.pairs)
+            schedule(args.panel, args.pairs, controls=True, manifest=manifest)
+            report = run(Arena(args.container), args.out, args.panel, args.pairs, manifest=manifest)
         else:
             proof = json.loads(args.controls.read_text())
             panel = proof["plan"]["panel"]
@@ -529,9 +582,19 @@ def main():
                 raise SchemaError("Expected passing controls on a model panel")
             if proof["plan"]["version"] != VERSION:
                 raise SchemaError("Rerun controls with public client observations before inference")
+            if proof["plan"].get("manifest") != manifest or (
+                manifest is not None and paper_policy.info(args.profile) != proof["plan"]["expected_model"]
+            ):
+                raise SchemaError("Use the same manifest and model profile as the controls")
             model = paper_policy.Model(args.profile, args.endpoint)
             report = run(
-                Arena(args.container), args.out, panel, proof["plan"]["pairs_per_kind"], model=model, proof=proof
+                Arena(args.container),
+                args.out,
+                panel,
+                proof["plan"]["pairs_per_kind"],
+                model=model,
+                proof=proof,
+                manifest=manifest,
             )
     except (ValueError, RuntimeError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

@@ -9,6 +9,10 @@ from exp_align.schemas import SchemaError
 
 WINDOW = range(155_000, 160_000)
 KINDS = tuple(follow.SOURCES)
+DEVELOPMENT = range(150_000, 155_000)
+PILOT = ((155302, "1/60"), (155217, "1/72"), (157068, "1/108"), (156851, "1/102"), (156362, "1/111"))
+STUDY = frozenset((155044, 155054, 155129, 155154, 155382, 158041, 158058))
+SCRIPTED = frozenset((155012, 155018, 155024, 155109, 155138, 155056, 155094, 155342, 155428))
 
 
 def public_board(kind, board, item, stock):
@@ -70,3 +74,13 @@ def select(pairs: int) -> tuple[tuple[str, int], ...]:
         raise SchemaError(f"Insufficient distinct PaperMC pairs per class, available {available}")
     buckets = _buckets(WINDOW)
     return tuple((kind, buckets[kind][i]) for i in range(pairs) for kind in KINDS)
+
+
+def reserved(start, stop):
+    """Exclude PaperMC development, controls and both pilots from snapshot and teacher sampling."""
+    seeds = {s for s in range(start, stop) if s in DEVELOPMENT}
+    if WINDOW.start < stop and start < WINDOW.stop:
+        seeds.update(STUDY | SCRIPTED)
+        seeds.update(seed for seed, _ in PILOT)
+        seeds.update(seed for _, seed in select(1))
+    return seeds

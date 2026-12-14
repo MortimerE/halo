@@ -12,6 +12,7 @@ from pathlib import Path
 from queue import Empty
 from typing import NamedTuple
 
+from exp_align.data import paper_manifest
 from exp_align.eval import paper_eval as runner
 from exp_align.eval import paper_policy, paper_worker
 from exp_align.infra import launch_gpu
@@ -32,12 +33,13 @@ PANELS = {"base": Limits(10, 30, 300, 0.50), "train": Limits(20, 60, 600, 1.50)}
 STARTUP_SECONDS = 300
 
 
-def plan(panel="base"):
+def plan(panel="base", *, manifest=None):
     if panel not in PANELS:
         raise SchemaError("Expected the base or train pilot")
     limits = PANELS[panel]
-    cases = runner.schedule(panel, 1, controls=False)
-    spec = runner._plan(panel, 1, paper_policy.info(PROFILE), cases)
+    pairs = 1 if manifest is None else None
+    cases = runner.schedule(panel, pairs, controls=False, manifest=manifest)
+    spec = runner._plan(panel, pairs, paper_policy.info(PROFILE), cases, manifest=manifest)
     if spec["max_model_calls"] != limits.calls or spec["trials"] != limits.trials:
         raise SchemaError("Unexpected PaperMC denominator")
     return spec
@@ -109,11 +111,12 @@ def application(panel="base"):
     return app, fn
 
 
-def run(server, proof, out, remaining, panel="base"):
+def run(server, proof, out, remaining, panel="base", *, manifest=None):
     check_budget(remaining, panel)
     if out.exists():
         raise SchemaError("Use a new private output directory")
-    runner._check_controls(proof, plan(panel), server.build)
+    spec = plan(panel, manifest=manifest)
+    runner._check_controls(proof, spec, server.build)
     app, fn = application(panel)
     with app.run(detach=False), launch_gpu.modal.Queue.ephemeral() as queue:
         model = Attached(queue, panel)
@@ -122,7 +125,9 @@ def run(server, proof, out, remaining, panel="base"):
             sys.stderr.write(f"Modal app {app.app_id}, call {call.object_id}\n")
             if receive(queue, "ready", STARTUP_SECONDS) != model.info:
                 raise RuntimeError("Timed out or received an unexpected Qwen worker")
-            result = runner.run(server, out, panel, 1, model=model, proof=proof)
+            result = runner.run(
+                server, out, panel, spec["pairs_per_kind"], model=model, proof=proof, manifest=manifest
+            )
             if call.get(timeout=20) != model.calls or model.index != model.calls:
                 raise RuntimeError("Incomplete Qwen pilot")
             return result
@@ -134,25 +139,34 @@ def run(server, proof, out, remaining, panel="base"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--panel", choices=PANELS, default="base")
+    parser.add_argument("--manifest", type=Path, help="pinned five-root training manifest")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--remaining-usd", type=float)
     parser.add_argument("--container")
     parser.add_argument("--controls", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    spec = plan(args.panel)
+    manifest = paper_manifest.load(args.manifest) if args.manifest else None
+    spec = plan(args.panel, manifest=manifest)
     limits = PANELS[args.panel]
     if not args.execute:
-        emit_final_json(
-            {k: spec[k] for k in ("panel", "version", "trials", "model", "max_model_calls")}
-            | {"dry_run": True, "estimated_limit_usd": limits.reserve_usd, "timeout_sec": limits.seconds}
-        )
+        preview = {k: spec[k] for k in ("panel", "version", "trials", "model", "max_model_calls")}
+        preview.update(dry_run=True, estimated_limit_usd=limits.reserve_usd, timeout_sec=limits.seconds)
+        if manifest is not None:
+            preview["manifest"] = manifest
+        if args.controls:
+            proof = json.loads(args.controls.read_text())
+            runner._check_controls(proof, spec, proof["build"])
+            preview.update(controls_digest=proof["digest"], controls_build=proof["build"])
+        emit_final_json(preview)
         return
     if not args.container or not args.controls or not args.out:
         parser.error("Use --container, --controls and a new --out on the private machine")
     check_budget(args.remaining_usd, args.panel)
     proof = json.loads(args.controls.read_text())
-    emit_final_json(run(runner.Arena(args.container), proof, args.out, args.remaining_usd, args.panel))
+    emit_final_json(
+        run(runner.Arena(args.container), proof, args.out, args.remaining_usd, args.panel, manifest=manifest)
+    )
 
 
 if __name__ == "__main__":

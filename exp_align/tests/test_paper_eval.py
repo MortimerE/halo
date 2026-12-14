@@ -88,11 +88,11 @@ class OnlineTests(unittest.TestCase):
             play = runner.play
             model = paper_policy.Model("q3", "http://127.0.0.1:8080/v1/chat/completions")
 
-            def fixture(_server, _client, key, c, route, policy):
+            def fixture(_server, _client, key, c, route, policy, *, opposite=None):
                 crossed = route == "swapped" or (route == "model" and c.kind == "owner")
                 arena, client = trial_io(c, crossed=crossed)
                 if policy is None:
-                    return play(arena, client, key, c, route, None)
+                    return play(arena, client, key, c, route, None, opposite=opposite)
                 plan = runner._script(c, "swapped" if crossed else "matched")
                 with patch.dict("os.environ", {}, clear=True), patch("http.client.HTTPConnection") as http:
                     response = http.return_value.getresponse.return_value

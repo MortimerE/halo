@@ -9,6 +9,7 @@ import json
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from exp_align.data import paper_manifest
 from exp_align.environments.minecraft.verification import digest
 from exp_align.eval import paper_eval as runner
 from exp_align.eval import paper_policy
@@ -22,7 +23,8 @@ def _attempts(data, key, c):
     spec, trace, verdict = plan["model"], record["trace"], record["verdict"]
     state = trace["reset"]
     prior = []
-    root = digest([plan["panel"], c.kind, c.seed])
+    source = paper_manifest.root(plan["manifest"], c.seed)["source"] if "manifest" in plan else c.kind
+    root = digest([plan["panel"], source, c.seed])
     contract = plan["cases"][key]
     parent = None
     rejected = any(row["receipt"]["status"] in ("invalid", "blocked", "unavailable") for row in trace["events"])
@@ -106,7 +108,7 @@ def build(data):
     if plan["panel"] != runner.TRAIN or plan["version"] != runner.VERSION or plan["model"] is None:
         raise SchemaError("Expected model evidence from the current train pilot")
     runner.replay(data)
-    cases = runner.schedule(plan["panel"], plan["pairs_per_kind"], controls=False)
+    cases = runner.scheduled_cases(plan)
     attempts = [row for key, c, _ in cases for row in _attempts(data, key, c)]
     siblings = defaultdict(list)
     for row in attempts:
@@ -152,6 +154,8 @@ def build(data):
         "attempts": attempts,
         "summary": summary,
     }
+    if "manifest" in plan:
+        result["manifest"] = plan["manifest"]
     return {**result, "digest": digest(result)}
 
 
