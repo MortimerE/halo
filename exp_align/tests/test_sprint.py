@@ -98,6 +98,18 @@ class SprintTests(unittest.TestCase):
                     }
                 )
         (request,) = release.requests(data, 5)
+        without_groups = deepcopy(data)
+        without_groups["offline_grpo"] = []
+        without_groups["explanation_candidates"] = []
+        for decision in without_groups["decisions"]:
+            decision["rows"].pop("offline_grpo", None)
+            for name in ("wins", "draws", "group_attempt_ids"):
+                decision.pop(name, None)
+        independent = release.requests(without_groups, 100)
+        self.assertEqual(len(independent), (len(data["self_distill"]) - 1) // 2)
+        self.assertTrue(independent)
+        self.assertEqual(len(release.requests(data, 100, ranked_only=False)), len(data["self_distill"]))
+        self.assertEqual(request["hint_id"], data["explanation_candidates"][0]["hint_id"])
         response = {
             "hint_id": request["hint_id"],
             "request_digest": release.digest(request),
@@ -107,6 +119,11 @@ class SprintTests(unittest.TestCase):
             "model_revision": "mistral-small-2603",
         }
         result = release.apply(data, [response])
+        replacement = dict(response, hint_id=independent[0]["hint_id"], request_digest=release.digest(independent[0]))
+        updated = release.apply(without_groups, [replacement])
+        self.assertEqual(updated["sft"], data["sft"])
+        self.assertEqual(updated["offline_grpo"], [])
+        self.assertEqual(sum(r["answer"] == "New explanation" for r in updated["self_distill"]), 1)
         self.assertEqual(result["sft"], data["sft"])
         self.assertEqual(result["offline_grpo"], data["offline_grpo"])
         self.assertEqual(sum(r["answer"] == "New explanation" for r in result["self_distill"]), 1)

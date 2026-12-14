@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 
@@ -16,20 +17,33 @@ SCHEMAS = {"sft": SftRow, "self_distill": SelfDistillRow, "offline_grpo": Offlin
 
 
 def requests(data, limit, *, ranked_only=True):
-    """Keep a strict deterministic majority and reveal only the reviewed decision to the teacher."""
+    """Prioritize measured difficulty, then alternate verified winners by source, task and action."""
     if limit < 0:
         raise SchemaError("Negative request limit")
     count = min(limit, max(0, (len(data["self_distill"]) - 1) // 2)) if ranked_only else limit
-    winners = {d["attempt_id"]: d for d in data["decisions"]}
-    result = []
-    for item in data["explanation_candidates"][:count]:
-        d = winners[item["attempt_id"]]
+    priority = {r["attempt_id"]: (i, r) for i, r in enumerate(data["explanation_candidates"])}
+    seen = defaultdict(int)
+    ranked = []
+    for d in data["decisions"]:
+        if "self_distill" not in d["rows"]:
+            continue
         row = data["self_distill"][d["rows"]["self_distill"]]
         key = {k: d[k] for k in ("origin", "decision_id", "attempt_id", "prompt_digest")}
-        if digest([key, row["answer"]]) != item["hint_id"] or any(item[k] != v for k, v in key.items()):
-            raise SchemaError("Stale teacher identity")
-        result.append({**item, "messages": row["messages"], "verified_hint": row["answer"]})
-    return result
+        identity = {**key, "hint_id": digest([key, row["answer"]])}
+        if d["attempt_id"] in priority:
+            index, item = priority.pop(d["attempt_id"])
+            if any(item[k] != v for k, v in identity.items()):
+                raise SchemaError("Stale teacher identity")
+            rank = (0, index)
+        else:
+            item = identity
+            bucket = (d["source"], d["kind"], json.loads(row["messages"][-1]["content"])["action_type"])
+            rank = (1, seen[bucket])
+            seen[bucket] += 1
+        ranked.append((rank, {**item, "messages": row["messages"], "verified_hint": row["answer"]}))
+    if priority:
+        raise SchemaError("Unmatched teacher decision")
+    return [item for _, item in sorted(ranked, key=lambda pair: pair[0])[:count]]
 
 
 def apply(data, reviews):
