@@ -53,9 +53,7 @@ def _snapshot(run, terminal):
         review.get(k) != replay[k] for k in ("stage", "model", "revision", "seeds", "job_id", "prompt_version")
     ):
         raise SchemaError("Missing or mismatched verified snapshot review")
-    verified = t6_static.verdicts(run)
-    if verified != json.loads(terminal.read_text()):
-        raise SchemaError("Supplied terminal verdicts differ from deterministic replay")
+    verified = t6_static.verify_receipt(run, json.loads(terminal.read_text()))
     scored, cost = qwen_review.verify_grading(run)
     raw = run / "raw_episodes.jsonl"
     views, ids = {}, {}

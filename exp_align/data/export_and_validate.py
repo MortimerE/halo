@@ -220,13 +220,10 @@ def _terminal_receipts(path: Path, run: Path, raw_sha: str, nodes: Mapping) -> t
     if len(attempts) != len(grades) or set(attempts) != grades.keys():
         raise SchemaError("Terminal verdicts must cover exactly the model attempts, including unknowns")
     # A raw digest binds the attempts, but says nothing about the labels attached to them.
-    # Never let an untrusted verifier name select a weaker check.
     try:
-        expected = t6_static.verdicts(run)
+        t6_static.verify_receipt(run, receipt)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         raise SchemaError(f"Cannot replay the original T6 snapshot cohort: {exc}") from exc
-    if receipt != expected:
-        raise SchemaError("Supplied terminal verdicts differ from deterministic replay")
     return grades, {"verifier": verifier, "sha256": hashlib.sha256(data).hexdigest()}
 
 

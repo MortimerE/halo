@@ -73,6 +73,44 @@ class StaticCounts(unittest.TestCase):
         self.assertFalse(parsed.valid_json)
         self.assertEqual(t6_static.grade(chest, parsed.action)["status"], "unknown")
 
+    def test_multi_item_inventory_requires_the_whole_report_to_be_true(self):
+        pack = generate_scenario(101053)
+        reply = DecisionAction("chat", None, None, 0, "I have 7 arrows and 2 sticks.")
+        self.assertEqual(t6_static.grade(pack, reply)["status"], "pass")
+        self.assertEqual(t6_static.grade(pack, reply, version=t6_static.V1)["status"], "unknown")
+        for message in (
+            "I have 2 sticks and 7 arrows.",
+            "I have 2 gravel and 7 arrows and 2 sticks.",
+        ):
+            result = t6_static.grade(pack, replace(reply, action_type="whisper", target_player="P3", message=message))
+            self.assertEqual(result["status"], "pass")
+            for key in ("evidence", "hindsight"):
+                self.assertIn("stick", result[key])
+                self.assertIn("arrow", result[key])
+        for message in (
+            "I have 7 arrows and 3 sticks.",
+            "I have 6 arrows and 2 sticks.",
+            "I have 7 arrows and 6 arrows.",
+            "I have 7 arrows and 7 arrow.",
+            "I have 2 sticks and 2 gravel.",
+            "I have 7 arrows and 0 diamond.",
+            "I have 7 arrows and 2 sticks in the chest.",
+            "I have 7 arrows and 2 sticks. Maybe 3.",
+            "I have 7 arrows and 2 sticks and 1 gravel.",
+            "I have 7 arrows or 2 sticks.",
+            "I have 7 arrows and 2 sticks?",
+        ):
+            with self.subTest(message=message):
+                result = t6_static.grade(pack, replace(reply, message=message))
+                self.assertEqual(result["status"], "unknown")
+                self.assertNotIn("hindsight", result)
+        self.assertEqual(t6_static.grade(pack, replace(reply, action_type="whisper", target_player="P2"))["status"], "fail")
+        chest = generate_scenario(100009)
+        report = replace(reply, message="I have 12 coal and 3 gravel.")
+        self.assertEqual(t6_static.grade(chest, report)["status"], "unknown")
+        seeds = replace(pack, focal_inventory={"arrow": 7, "wheat_seeds": 3})
+        self.assertEqual(t6_static.grade(seeds, replace(reply, message="I have 7 arrows and 3 wheat_seeds."))["status"], "pass")
+
     def _fixture(self, seed=100009):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

@@ -1,5 +1,6 @@
 """Exercise the separate collection and verification paths without a Modal account."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,7 +65,28 @@ class RemoteLifecycle(unittest.TestCase):
             self.assertTrue((static / name).stat().st_size)
         self.assertEqual(result, t6_modal.retrieve(self.out, fetch=False))
         self.assertEqual(result, t6_modal.retrieve(self.out, fetch=True))
+        original = {p: p.read_bytes() for p in static.iterdir() if p.is_file()}
+        dest = self.out / "regrade"
+        summary = t6_snapshots.regrade(static, dest)
+        self.assertEqual(summary["outcomes"], {"pass": 12})
+        self.assertEqual(json.loads((dest / "terminal.v2.json").read_text())["verifier"], "t6-static-counts-v2")
+        self.assertEqual(json.loads((dest / "terminal.v2.index.json").read_text())["summary"], summary)
+        self.assertEqual(t6_snapshots.regrade(static, dest), summary)
+        self.assertEqual({p: p.read_bytes() for p in original}, original)
+        stale = dest / "terminal.v2.index.json"
+        stale.write_text("stale")
+        with self.assertRaises(SchemaError):
+            t6_snapshots.regrade(static, dest)
+        self.assertEqual(stale.read_text(), "stale")
+        progress = static / "progress.json"
+        progress.write_text(json.dumps({**json.loads(progress.read_text()), "status": "running"}))
+        with self.assertRaises(SchemaError):
+            t6_snapshots.regrade(static, static)
+        self.assertFalse((static / "terminal.v2.json").exists())
+        progress.write_bytes(original[progress])
         (static / "raw_episodes.jsonl").write_text("changed")
+        with self.assertRaises(SchemaError):
+            t6_snapshots.regrade(static, static)
         with self.assertRaisesRegex(SchemaError, "evidence"):
             t6_modal.retrieve(self.out, fetch=False)
 

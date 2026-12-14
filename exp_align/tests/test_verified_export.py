@@ -79,6 +79,33 @@ class VerifiedExport(unittest.TestCase):
         self.assertTrue(self.validate(views=("sft",))["ok"])
         self.assertFalse(self.validate()["ok"])
 
+    def test_both_verifiers_replay_with_their_own_targets_and_reject_relabeling(self):
+        pair = DecisionAction("chat", None, None, 0, "I have 7 arrows and 2 sticks.")
+        self.collect([pair, self.good, *([self.miss] * 4)])
+        modern = json.loads(self.terminal.read_bytes())
+        self.assertEqual(modern["verifier"], "t6-static-counts-v2")
+        self.assertEqual(modern["verdicts"][0]["status"], "pass")
+        original = self.root / "terminal.json"
+        job = {"seeds": [self.scene.seed], "calls": 6, "start": 101000}
+        t6_snapshots.grade_static(self.run, job, original, version="t6-static-counts-v1")
+        old = original.read_bytes()
+        self.assertEqual(json.loads(old)["verdicts"][0]["status"], "unknown")
+        t6_snapshots.grade_static(self.run, job, original)
+        self.assertEqual(original.read_bytes(), old)
+        with self.assertRaises(SchemaError):
+            t6_snapshots.grade_static(self.run, job, original, version=t6_static.VERSION)
+        for path, winner in ((original, self.good), (self.terminal, pair)):
+            qwen_review.review(self.run, gpu_cost=0.1, billed_seconds=2, out=None, parent=None, terminal_path=path)
+            mix = t6_mix.build([(self.run, path)], [])
+            self.assertEqual(mix["sft"][0]["messages"][-1]["content"], canonical_decision_json(winner))
+            self.assertEqual(len(mix["self_distill"]), 1)
+        self.terminal.write_text(json.dumps({**modern, "verifier": "t6-static-counts-v1"}))
+        with self.assertRaisesRegex(SchemaError, "replay"):
+            self.review()
+        with self.assertRaisesRegex(SchemaError, "replay"):
+            t6_mix.build([(self.run, self.terminal)], [])
+        self.assertEqual(original.read_bytes(), old)
+
     def test_stock_source_count_and_recipient_are_independent(self):
         for seed in (100009, 101053):
             scene = scenarios.generate_scenario(seed)

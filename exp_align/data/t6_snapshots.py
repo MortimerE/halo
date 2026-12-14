@@ -1,6 +1,9 @@
 """Filtered T6 timeline decisions, sibling sampling and delayed evidence indexing."""
 
+import argparse
 import asyncio
+import json
+import os
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
@@ -10,7 +13,7 @@ from exp_align.data.eligibility import prepare_branches
 from exp_align.environments.minecraft import scenarios
 from exp_align.environments.minecraft.verification import digest
 from exp_align.eval import paper_policy
-from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json
+from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, emit_final_json
 
 # Contiguous fresh portion before the development and PaperMC windows.
 WINDOW = range(101_000, 150_000)
@@ -129,7 +132,7 @@ def check_selection(receipt):
         raise SchemaError("Expected a filtered T6 snapshot cohort at the pinned sampler")
 
 
-def grade_static(run: Path, job: dict, out: Path):
+def grade_static(run: Path, job: dict, out: Path, *, version: str | None = None):
     """Join immutable attempts to the original action fork, without treating unknown as a loss."""
     receipt = qwen_review.replay(run)
     check_selection(receipt)
@@ -139,7 +142,7 @@ def grade_static(run: Path, job: dict, out: Path):
         or receipt["seeds"] != select(job["start"], len(receipt["seeds"]))
     ):
         raise SchemaError("Snapshot cohort does not match the frozen selection")
-    verdicts = t6_static.write_verdicts(run, out)
+    verdicts = t6_static.write_verdicts(run, out, version=version)
     status = {r["sample_id"]: r["status"] for r in verdicts["verdicts"]}
     raw = run / "raw_episodes.jsonl"
     nodes, _ = export_and_validate._read_model_nodes(raw)
@@ -170,7 +173,7 @@ def grade_static(run: Path, job: dict, out: Path):
         "mixed_return_groups": mixed,
         "training_targets": 0,
     }
-    atomic_write_json(
+    t6_static.write_once(
         out.with_suffix(".index.json"),
         {
             "raw_sha256": verdicts["raw_sha256"],
@@ -180,3 +183,38 @@ def grade_static(run: Path, job: dict, out: Path):
         },
     )
     return summary
+
+
+def regrade(run: Path, destination: Path) -> dict:
+    """Regrade a completed static worker offline, leaving its original receipts and conduct work intact."""
+    launch = json.loads((run.parent / "launch.json").read_bytes())
+    state = json.loads((run / "progress.json").read_bytes())
+    job = launch["spec"]["jobs"]["static"]
+    if (
+        state["status"] != "complete"
+        or state["name"] != "static"
+        or state["group"] != launch["group"]
+        or state["job"] != digest(job)
+        or state["plan"] != launch["digest"]
+        or launch["digest"] != digest(launch["spec"])
+    ):
+        raise SchemaError("Expected a completed static worker matching the original launch")
+    for name in ("cohort.json", "mining_result.json", "raw_episodes.jsonl"):
+        if state["files"].get(name) != export_and_validate._sha256_file(run / name):
+            raise SchemaError(f"Changed or missing worker evidence: {name}")
+    t6_static.verify_receipt(run, json.loads((run / "terminal.json").read_bytes()))
+    return grade_static(run, job, destination / "terminal.v2.json", version=t6_static.VERSION)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Regrade a completed static T6 run locally. No model calls.")
+    parser.add_argument("run", type=Path, help="Fetched static directory containing terminal.json")
+    parser.add_argument("--out-dir", type=Path, help="Destination for terminal.v2.json and terminal.v2.index.json")
+    args = parser.parse_args()
+    os.umask(0o077)
+    destination = args.out_dir or args.run
+    try:
+        summary = regrade(args.run, destination)
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        parser.error(str(exc))
+    emit_final_json({**summary, "verifier": t6_static.VERSION, "terminal": str(destination / "terminal.v2.json")})
