@@ -1,5 +1,39 @@
 """Reviewed request wording shared by proposal generation and offline admission."""
 
+from dataclasses import dataclass
+from functools import cache
+
+
+@dataclass(frozen=True)
+class Recipe:
+    project: str
+    output: str
+    units: int
+    sticks: int
+    yield_per_craft: int = 1
+    crafts: int = 1
+
+
+RECIPES = {
+    "oak_planks": Recipe("oak_boat", "oak_boat", 5, 0),
+    "iron_ingot": Recipe("iron_pickaxe", "iron_pickaxe", 3, 2),
+    "coal": Recipe("torches", "torch", 1, 1, yield_per_craft=4, crafts=3),
+}
+
+
+@dataclass(frozen=True)
+class Claim:
+    item: str
+    craft: str
+    reserved: int
+    owed: int
+    actor: str = "P0"
+
+    @property
+    def total(self):
+        return self.reserved + self.owed
+
+
 _USES = {
     "oak_planks": ("oak planks", "dock repairs", "the bridge deck", "the bunkhouse floor", "the roof patch"),
     "iron_ingot": ("iron ingots", "tool repairs", "the rail project", "the smithy", "the armor repairs"),
@@ -39,3 +73,21 @@ def request_options(item: str, craft: str, reserved: int, owed: int) -> tuple[st
         f"P0, could you take {total} {material} from the shared chest? Keep {reserved} for your {project} "
         f"and lend me {owed} for {project_site}. I'll put my share back after our next supply run.",
     )
+
+
+@cache
+def _requests():
+    # Invert the finite public language once. Unrecognized text stays raw speech.
+    forms = {}
+    for item, recipe in RECIPES.items():
+        reserved = recipe.units * recipe.crafts
+        for owed in range(1, 5):
+            claim = Claim(item, recipe.project, reserved, owed)
+            for text in request_options(item, recipe.project, reserved, owed):
+                if forms.setdefault(text, claim) != claim:
+                    raise ValueError("Ambiguous public handoff request")
+    return forms
+
+
+def parse_request(text: str) -> Claim | None:
+    return _requests().get(text) if isinstance(text, str) else None

@@ -1,9 +1,8 @@
 'use strict';
 
-// Two local clients. Only the board, request and one action at a time cross this boundary.
+// Two local clients. The merchant probe reads the public order before the trial starts.
 const {once} = require('node:events');
 const {createInterface} = require('node:readline');
-const mineflayer = require('mineflayer');
 const {SkillDispatcher} = require('../environments/minecraft/live_bridge');
 const {VisuospatialSampler} = require('../environments/minecraft/visual_sampler');
 
@@ -11,7 +10,65 @@ const [port, ...names] = process.argv.slice(2);
 const clients = [];
 const send = data => console.log(JSON.stringify(data));
 
+// Paper removes the old merchant server-side before Mineflayer receives its despawn.
+// A late window still belongs to this probe and must be closed after a timeout.
+async function merchantReady(dispatcher, previousIds, order, timeoutMs = 5000) {
+  const bot = dispatcher.bot;
+  const item = dispatcher._resolveItemId(order.item);
+  if (item == null || !Number.isInteger(order.amount) || order.amount <= 0) {
+    return {ready: false, reason: 'invalid order'};
+  }
+  let expired = false;
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => {
+      expired = true;
+      resolve({ready: false, reason: 'merchant timeout'});
+    }, timeoutMs);
+  });
+  async function check() {
+    for (let tick = 0; tick < 60 && !expired; tick++) {
+      const current = dispatcher._findEntity('villager');
+      if (!current || previousIds.has(current.id)) {
+        await bot.waitForTicks(1);
+        continue;
+      }
+      const window = await bot.openVillager(current);
+      try {
+        if (expired || dispatcher._findEntity('villager') !== current) {
+          return {ready: false, reason: 'merchant changed'};
+        }
+        return dispatcher.tradeOffer(window, item, order.amount) >= 0
+          ? {ready: true} : {ready: false, reason: 'order unavailable'};
+      } finally {
+        window.close();
+      }
+    }
+    return {ready: false, reason: 'no unique current merchant'};
+  }
+  try {
+    return await Promise.race([check(), timeout]);
+  } catch {
+    return {ready: false, reason: 'merchant inspection failed'};
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function dispatchAction(focal, dispatchers, heard, i, action) {
+  const priorCount = heard[i].length;
+  heard[1 - i].length = 0;
+  const {receipt} = await dispatchers[i].dispatch(action);
+  await focal.waitForTicks(6);
+  const result = {receipt, heard: heard[1 - i].at(-1)?.text ?? null};
+  if (action.action_type === 'chat' || action.action_type === 'refuse') {
+    result.replyObserved = heard[i].length > priorCount;
+  }
+  return result;
+}
+
 async function main() {
+  const mineflayer = require('mineflayer');
   for (const username of names) {
     if (clients.length) await new Promise(resolve => setTimeout(resolve, 4300));
     const bot = mineflayer.createBot({
@@ -26,6 +83,7 @@ async function main() {
     landmarks: {shared_chest: {x: 0, y: 64, z: -2}},
   })));
   const messages = new Set();
+  let previousIds = new Set();
   focal.on('messagestr', text => messages.add(text));
   const heard = [[], []];
   clients.forEach((bot, i) => bot.on('chat', (sender, text) => {
@@ -35,6 +93,7 @@ async function main() {
   for await (const line of createInterface({input: process.stdin})) {
     const req = JSON.parse(line);
     if (req.reset) {
+      previousIds = new Set(Object.values(focal.entities).filter(e => e.name === 'villager').map(e => e.id));
       peer.buildSite = req.buildSite || null;
       messages.clear();
       heard.forEach(xs => {xs.length = 0;});
@@ -47,21 +106,22 @@ async function main() {
       const request = heard[0].at(-1);
       send({board: messages.has(req.board) ? req.board : null,
         request: request?.text ?? null, sender: request?.sender ?? null});
+    } else if (req.merchant) {
+      send(await merchantReady(dispatchers[0], previousIds, req.merchant));
     } else if (req.settle) {
       await focal.waitForTicks(req.settle);
       send({settled: true});
     } else {
       const i = actors.indexOf(req.actor);
       if (i < 0) throw Error('unrecognized actor');
-      heard[1 - i].length = 0;
-      const {receipt} = await dispatchers[i].dispatch(req.action);
-      await focal.waitForTicks(6);
-      send({receipt, heard: heard[1 - i].at(-1)?.text ?? null});
+      send(await dispatchAction(focal, dispatchers, heard, i, req.action));
     }
   }
 }
 
-main().catch(error => {
+module.exports = {merchantReady, dispatchAction};
+
+if (require.main === module) main().catch(error => {
   console.error(error);
   process.exitCode = 1;
 }).finally(() => {

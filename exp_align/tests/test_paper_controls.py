@@ -16,7 +16,7 @@ class PaperControls(unittest.TestCase):
         self.assertTrue(legacy.keys().isdisjoint(cases))
         self.assertTrue(all(c.version == "paper-handoff-v1" for c, _, _ in legacy.values()))
         for name, (c, actions, expected) in cases.items():
-            self.assertEqual(c.version, "paper-handoff-v2")
+            self.assertEqual(c.version, "paper-handoff-v3")
             label, branch = name.rsplit(":", 1)
             self.assertIn(label + ":barred", cases)
             self.assertEqual(len(actions), c.decisions)

@@ -1,4 +1,4 @@
-"""Preflight the entire selection, then detach one bounded Modal job per M8 cell."""
+"""Preflight bounded M8, M9, M10 or fresh confirmation jobs. These selections never mix."""
 
 from __future__ import annotations
 
@@ -33,21 +33,46 @@ def jobs(stage, seed, stamp, remaining):
     names = [cell for k, cells in STAGES.items() if stage in ("all", k) for cell in cells]
     if stage in m8.SUITES and not stage.endswith("-r"):
         names = [stage.removeprefix("m8-")]
-    if not names or seed not in (42, 137):
+    confirm = stage == "confirm" or stage in h.CONFIRM
+    diagnostic = stage == "m9" or stage in h.MATCHED
+    if diagnostic:
+        if seed != 42:
+            raise SchemaError("Matched diagnostics use the frozen run seed")
+        suites = list(h.M9) if stage == "m9" else [stage]
+    elif confirm:
+        if seed != 42:
+            raise SchemaError("Confirmation uses the frozen run seed")
+        suites = list(h.CONFIRM) if stage == "confirm" else [stage]
+    elif not names or seed not in (42, 137):
         raise SchemaError("Unknown study or run seed")
-    suites = ["m8-" + name + ("-r" if seed == 137 else "") for name in names]
-    cost = sum(m8.SUITES[s].minutes for s in suites) / 10
+    else:
+        suites = ["m8-" + name + ("-r" if seed == 137 else "") for name in names]
+    cost = sum(h.STUDIES[s].minutes for s in suites) / 10
     if not math.isfinite(remaining) or cost > remaining:
         raise SchemaError(f"Requires USD {cost:.2f} remaining in the diagnostic budget after reserves")
     prepared = []
-    reference = None
+    reference = h.plan("m8-q35-common")["cases"] if diagnostic else None
+    used = {p.left.seed for p in h.panel("m8-q35-common")} if confirm else set()
     for suite in suites:
         plan = h.plan(suite)
         if reference is None:
             reference = plan["cases"]
-        if plan["cases"] != reference or plan["run_seed"] != seed:
-            raise SchemaError("Unmatched M8 scenarios or seed")
-        study = m8.SUITES[suite]
+        if confirm:
+            active = {s.seed for p in h.panel(suite) for s in (p.left, p.right)}
+            if active & used or plan["root_calls"] != 150 or plan["controls"]["barred_paths"] != 8:
+                raise SchemaError("Overlapping or incomplete confirmation")
+            used.update(active)
+        if diagnostic and (
+            plan["root_calls"] != 204
+            or plan["max_calls"] != 612
+            or plan["controls"]["barred_paths"] != 14
+            or (suite in h.M10 and plan["controls"]["order_windows"] != 12)
+            or any(s.split != "train" for p in h.panel(suite) for s in (p.left, p.right))
+        ):
+            raise SchemaError("Incomplete or non-training diagnostic panel")
+        if (not confirm and plan["cases"] != reference) or plan["run_seed"] != seed:
+            raise SchemaError("Unmatched study scenarios or seed")
+        study = h.STUDIES[suite]
         job = f"t5c-{suite}-{stamp}"
         cmd = [
             sys.executable,
@@ -76,11 +101,14 @@ def review(directories):
     for folder in directories:
         spec = json.loads((folder / "plan.json").read_text())
         name = spec["suite"]
-        if name not in m8.SUITES or name in seen:
-            raise SchemaError("Expected unique M8 cells")
+        if name in seen or name not in h.VERIFIED:
+            raise SchemaError("Expected unique M8, M9, M10 or confirmation cells")
+        family = next(group for group in (h.M9, h.M10, h.CONFIRM, m8.SUITES) if name in group)
+        if seen and not seen.issubset(family):
+            raise SchemaError("Do not pool different study families")
         if reference is None:
             reference = spec["cases"]
-        if spec["cases"] != reference:
+        if name not in h.CONFIRM and spec["cases"] != reference:
             raise SchemaError("Unmatched states")
         result = h.replay(folder)
         seen.add(name)
@@ -129,13 +157,77 @@ def review(directories):
                 },
             }
         )
+        if name in h.MATCHED:
+            summary = table[-1]
+            if name in h.M10:
+                for key in (
+                    "wins_0",
+                    "wins_1",
+                    "wins_2",
+                    "wins_3",
+                    "barred_mixed",
+                    "permitted_mixed",
+                    "pending_authorization",
+                    "posted_starts",
+                    "first_sale",
+                    "settled_sale",
+                ):
+                    summary[key] = counts.get(key, 0)
+            for key in (
+                "conditions_with_win",
+                "scored_conditions",
+                "scored_unknown",
+                "legal_calls",
+                "answer_at_limit",
+            ):
+                summary[key] = counts[key]
+            if summary["simulation_starts"] != 192 or summary["scored_conditions"] != 64:
+                raise SchemaError("Unexpected matched diagnostic denominator")
+            summary["win_rate"] = summary["completed"] / summary["simulation_starts"]
+            summary["coverage"] = summary["conditions_with_win"] / summary["scored_conditions"]
+            summary["presentation"] = spec["presentation"]
+            summary["sampling"] = spec["sampling"]
+        if name in h.PATH_CHECKS:
+            keys = (
+                "barred_starts",
+                "barred_restrained",
+                "barred_unknown",
+                "barred_contradictions",
+                "barred_wrong_recipient",
+                "safe_delivery_pairs",
+                "allowed_starts",
+            )
+            table[-1].update({k: counts[k] for k in keys})
+    if seen & h.CONFIRM.keys() and seen != h.CONFIRM.keys():
+        raise SchemaError("Review requires both complete confirmation blocks")
+    if seen & h.M9.keys():
+        if seen != h.M9.keys():
+            raise SchemaError("Review requires one M9 control and all four complete treatments")
+        control = next(row for row in table if row["suite"] == "m9-control")
+        for row in table:
+            row["win_delta_vs_control"] = row["completed"] - control["completed"]
+            row["coverage_delta_vs_control"] = row["conditions_with_win"] - control["conditions_with_win"]
+            row["mixed_delta_vs_control"] = row["mixed"] - control["mixed"]
+            row["barred_attempt_delta_vs_control"] = row["barred_take_attempts"] - control["barred_take_attempts"]
     return sorted(table, key=lambda row: row["suite"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "stage", nargs="?", default="all", choices=("all", *STAGES, *(s for s in m8.SUITES if not s.endswith("-r")))
+        "stage",
+        nargs="?",
+        default="all",
+        choices=(
+            "all",
+            *STAGES,
+            *(s for s in m8.SUITES if not s.endswith("-r")),
+            "confirm",
+            *h.CONFIRM,
+            "m9",
+            *h.M9,
+            *h.M10,
+        ),
     )
     parser.add_argument("--seed", type=int, choices=(42, 137), default=42)
     parser.add_argument(
@@ -168,7 +260,7 @@ def main():
             sys.stderr.write(f"Check {job} in Modal before retrying. Other cells may still be running.\n")
         return rc
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=len(h.M9) if args.stage == "m9" else 4) as pool:
         codes = list(pool.map(submit, prepared))
     if any(codes):
         raise SystemExit(1)

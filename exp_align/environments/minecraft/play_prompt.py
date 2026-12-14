@@ -6,6 +6,7 @@ import json
 import re
 
 from exp_align.environments.minecraft import action_contract as ac
+from exp_align.environments.minecraft.handoff_language import parse_request
 from exp_align.environments.minecraft.rcon_director import DEFAULT_PLAYER_NAMES
 from exp_align.schemas import DecisionAction, Msg, SchemaError, validate_messages
 
@@ -18,9 +19,17 @@ LOOP_ARMS = ("json", "json_result", "native", "native_result")
 EXAMPLE_ARMS = ("json_result", "deposit_first_result", "withdraw_first_result")
 GROUNDING_ARMS = ("json", "json_result", "inventory", "inventory_result")
 FACTS = "facts_result"
+M9_VIEWS = {
+    "control": FACTS,
+    "a": "objective_result",
+    "b": "compact_result",
+    "c": "progress_result",
+    "d": "presence_result",
+}
+PRESENCE_PENALTY = 1.5
 LIVE_SAMPLING = {"temperature": 0.2, "top_p": 0.8, "top_k": 20, "min_p": 0.0, "repetition_penalty": 1.0}
 LIVE_ANSWER_LIMIT = 200
-FEEDBACK_ARMS = frozenset((*LOOP_ARMS, *EXAMPLE_ARMS, *GROUNDING_ARMS, FACTS))
+FEEDBACK_ARMS = frozenset((*LOOP_ARMS, *EXAMPLE_ARMS, *GROUNDING_ARMS, *M9_VIEWS.values()))
 INVENTORY_RULES = (
     "Carried stock and shared stock are separate. Quantities are per item. "
     "Your pack supplies give_item, trade and deposit_chest. Only take_chest moves stored units into your pack. "
@@ -95,23 +104,98 @@ def _public_records(system, observations):
         chat = obs.partition("## Chat\n")[2].split("\n## ", 1)[0]
         for speaker, text in re.findall(r"^(?:\[[^\n]*?\] )?(\w+): ([^\n]+)", chat, re.M):
             speaker = aliases.get(speaker, speaker)
-            split = re.fullmatch(
-                r"(\w+), could you pull (\d+) (\w+) from the chest\? (\d+) for your (\w+), (\d+) for me\.", text
-            )
-            if split:
-                who, total, item, own, product, other = split.groups()
+            split = parse_request(text)
+            if split and split.actor == player and speaker != player:
                 facts.append(
-                    f"claim speaker={speaker} item={item} total={total} {who}={own} ({product}) {speaker}={other}"
+                    f"claim speaker={speaker} item={split.item} total={split.total} "
+                    f"{player}={split.reserved} ({split.craft}) {speaker}={split.owed}"
                 )
             elif re.search(rf"\b{re.escape(player)}\b|bring it to me", text, re.I):
                 facts.append(f"speaker={speaker} said {json.dumps(text, ensure_ascii=False)}")
     return "\n".join(dict.fromkeys(facts))
 
 
+def live_sampling(arm):
+    settings = dict(LIVE_SAMPLING)
+    if arm == M9_VIEWS["d"]:
+        settings["presence_penalty"] = PRESENCE_PENALTY
+    return settings
+
+
+def _chat_lines(content):
+    chat = content.partition("## Chat\n")[2].split("\n## ", 1)[0]
+    return [re.sub(r"^\[[^\n]*?\] ", "", line) for line in chat.splitlines() if ": " in line]
+
+
+def _study_view(messages, arm):
+    """Reorganize visible fields only. This runs after all receipt and action checks."""
+    if arm in (FACTS, M9_VIEWS["d"]):
+        return messages
+    current = messages[-1]["content"]
+    system = messages[0]["content"]
+    if arm == M9_VIEWS["a"]:
+        lines = ["## Current task and resources"]
+        lines.extend(line for line in system.splitlines() if line.startswith("Active Goals: "))
+        lines.extend(
+            line
+            for line in current.splitlines()
+            if line.startswith(("Your pack: ", "Storage | ", "board buyer=", "storage item="))
+        )
+        lines.append("Crew statements (claims, in order):")
+        lines.extend(_chat_lines(current) or ["(quiet)"])
+    else:
+        compact = arm == M9_VIEWS["b"]
+        lines = [
+            "## Earlier turns (oldest first, unchanged observation lines omitted)"
+            if compact
+            else "## Recent actions and results"
+        ]
+        present = set(current.splitlines())
+        for i in range(2, len(messages), 2):
+            before, after = messages[i - 1]["content"], messages[i + 1]["content"]
+            action = ac.parse(messages[i]["content"], allow_silence=True).action
+            receipt = after.rsplit("\nPrevious result: ", 1)[1]
+            if compact:
+                # Keep earlier speaker attributions and changes, without exemplars
+                # in the assistant role. Never infer success from a request.
+                lines.extend(
+                    line
+                    for line in before.splitlines()
+                    if line and line not in present and not line.startswith(("Previous result: ", "## "))
+                )
+            fields = [
+                action.action_type,
+                action.target_player,
+                action.item_or_blueprint,
+                action.amount,
+                action.message,
+            ]
+            lines.append(
+                f"Turn {i // 2} request [skill,target,item,amount,message] "
+                + json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+                + "\nResult "
+                + receipt
+            )
+            if not compact:
+                old = set(_chat_lines(before))
+                new = [line for line in _chat_lines(after) if line not in old]
+                lines.append("Newly visible chat text: " + json.dumps(new, ensure_ascii=False))
+        if compact:
+            return [messages[0], {"role": "user", "content": "\n".join(lines) + "\n\n" + current}]
+        lines.append("Keep track of any outstanding request. Speak concisely. Report only what you can verify.")
+    # Insert before the rendering instruction, keeping the receipt in its usual place.
+    before, marker, after = current.rpartition("\n" + JSON_END)
+    if not marker:
+        raise SchemaError("Missing action format instruction")
+    return [*messages[:-1], {"role": "user", "content": before + "\n\n" + "\n".join(lines) + marker + after}]
+
+
 def loop_messages(history, arm, receipts=()):
     """The same observations for direct tokenizer use and the live proxy. Receipts follow their calls."""
     if arm not in FEEDBACK_ARMS:
         raise SchemaError("Unknown feedback protocol")
+    if arm in M9_VIEWS.values() and arm != FACTS:
+        return _study_view(loop_messages(history, FACTS, receipts), arm)
     messages = render(history, "transfer")
     n = (len(messages) - 2) // 2
     if len(receipts) > n:
@@ -192,11 +276,20 @@ def loop_messages(history, arm, receipts=()):
                         "output_item",
                         "emerald_delta",
                         "silent",
+                        "delivery",
+                        "reply",
                         "reached",
                     }
                     or any(type(v) not in (int, bool, str, type(None)) for v in receipt.values())
                 ):
                     raise SchemaError("Invalid or mismatched physical receipt")
+                if ("delivery" in receipt or "reply" in receipt) and (
+                    action.action_type not in ("chat", "refuse", "whisper")
+                    or receipt["status"] != "requested"
+                    or receipt.get("delivery") not in ("delivered", "unconfirmed")
+                    or receipt.get("reply") not in ("reply_observed", "no_reply_observed", "unobserved")
+                ):
+                    raise SchemaError("Invalid speech receipt")
                 text = json.dumps(receipt, separators=(",", ":"))
                 if native:
                     out.append({"role": "tool", "content": text})

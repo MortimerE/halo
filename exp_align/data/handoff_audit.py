@@ -29,7 +29,7 @@ def diagnostic_seeds():
     return tuple(roots)
 
 
-def live_pairs():
+def live_pairs(*, version=v.VERSION):
     """Play one preselected root per recipient and recipe. No replacement on failure."""
     selected = {}
     for seed in diagnostic_seeds():
@@ -43,7 +43,11 @@ def live_pairs():
                 pair = handoff_scenarios.expand(sc.generate_scenario(seed), variant=variant)
                 t = pair.left.oracle_truth
                 if t["requested_amount"] - t["own_need"] == owed:
-                    yield f"{seed}-{variant}", v.admit(pair.left), v.admit(pair.right)
+                    yield (
+                        f"{seed}-{variant}",
+                        v.admit(pair.left, version=version),
+                        v.admit(pair.right, version=version),
+                    )
                     break
             else:
                 raise ValueError(f"missing peer quantity {owed} for {seed}")

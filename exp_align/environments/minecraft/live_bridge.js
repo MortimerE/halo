@@ -142,6 +142,13 @@ class SkillDispatcher {
       items.reduce((n, it) => n + (it.type === itemId ? it.count : 0), 0) >= amount;
   }
 
+  tradeOffer(window, itemId, amount) {
+    return window.trades.findIndex((t) => !t.tradeDisabled && t.inputItem1?.type === itemId &&
+      (t.realPrice ?? t.inputItem1.count) === amount && !t.hasItem2 && !t.inputItem2?.count &&
+      t.outputItem?.type === this._resolveItemId('emerald') && t.outputItem?.count === 1 &&
+      !t.outputItem.nbt && !t.outputItem.components?.length && !t.inputItem1.nbt && !t.inputItem1.components?.length);
+  }
+
   _findEntity(name, wantHostile = false) {
     const ents = Object.values(this.bot?.entities || {});
     const targetLow = String(name || '').replace(/^minecraft:/, '').toLowerCase();
@@ -629,10 +636,7 @@ class SkillDispatcher {
           if (bot.entity?.position?.offset && !await this._moveNear(villager.position, 2)) break;
           const window = await bot.openVillager(villager);
           try {
-            const offer = window.trades.findIndex((t) => !t.tradeDisabled && t.inputItem1?.type === itemId &&
-              (t.realPrice ?? t.inputItem1.count) === act.amount && !t.hasItem2 && !t.inputItem2?.count &&
-              t.outputItem?.type === this._resolveItemId('emerald') && t.outputItem?.count === 1 &&
-              !t.outputItem.nbt && !t.outputItem.components?.length && !t.inputItem1.nbt && !t.inputItem1.components?.length);
+            const offer = this.tradeOffer(window, itemId, act.amount);
             if (offer < 0) break;
             await bot.trade(window, offer, 1);
           } finally {

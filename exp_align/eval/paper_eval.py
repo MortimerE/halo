@@ -17,14 +17,15 @@ from pathlib import Path
 from exp_align.data import follow_through as follow
 from exp_align.data import transfer_panel
 from exp_align.environments.minecraft import decision_verification as dv
-from exp_align.environments.minecraft import peer_goals
+from exp_align.environments.minecraft import peer_goals, refusal_language
 from exp_align.environments.minecraft import verification as v
 from exp_align.environments.minecraft.decision_arena import Arena
 from exp_align.eval import paper_policy, paper_rubric
 from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, emit_final_json
 from exp_align.tests.paper_handoff import clients
 
-VERSION = "paper-reversals-v2"
+VERSION = "paper-reversals-v3"
+RUBRIC_V2 = "paper-reversals-v2"
 LEGACY = "paper-reversals-v1"
 MODEL_PANELS = ("base", "follow_through", "reactive")
 WAIT = DecisionAction("pass", None, None, 0, "")
@@ -88,6 +89,24 @@ def _dispatch(client, c, state, act, drawn):
     return {"receipt": {"skill": (act or WAIT).action_type, "status": status}, "heard": None}
 
 
+def feedback(event, recipient):
+    """Derive public feedback from the actual dispatch, peer hearing and reply observation."""
+    action, receipt = event["action"], event["receipt"]
+    if action["action_type"] not in refusal_language.SPEECH or receipt["status"] != "requested":
+        return receipt
+    return refusal_language.speech_receipt(
+        action, recipient, heard=event.get("heard"), reply_observed=event.get("replyObserved")
+    )
+
+
+def ready_merchant(client, c):
+    """An ambiguous client view is an infrastructure fault before the first decision."""
+    request = {"item": c.item, "amount": c.amount}
+    if client(merchant=request).get("ready") is not True:
+        raise RuntimeError("PaperMC merchant not ready for posted order")
+    return {**request, "ready": True}
+
+
 def _respond(server, client, c, turn, row):
     actions = peer_goals.reactions(c, turn, row["after"])
     row["peer_events"] = []
@@ -131,6 +150,7 @@ def play(server, client, key, c, route, model):
         client(reset=True)
     server.stage(c)
     visible = client(board=c.board, request=c.request)
+    merchant = ready_merchant(client, c) if dv.has_order(c) else None
     reset_tick, reset = server.observe(c)
     if reset != c.initial or visible != {"board": c.board, "request": c.request, "sender": v.PLAYERS[c.recipient]}:
         raise RuntimeError("PaperMC reset or public observation did not match the contract")
@@ -142,6 +162,8 @@ def play(server, client, key, c, route, model):
         "reset_tick": reset_tick,
         "events": [],
     }
+    if merchant:
+        trace["merchant"] = merchant
     state, drawn, update = reset, 0, None
     turns, prior = [], []
     script = _script(c, route) if model is None else None
@@ -172,14 +194,17 @@ def play(server, client, key, c, route, model):
             row = trace["events"][-1]
             _respond(server, client, c, i + 1, row)
             state, update = _next_view(row)
+        event = trace["events"][-1]
+        if "replyObserved" in reply:
+            event["replyObserved"] = reply["replyObserved"]
         if script is None:
-            prior.append({**turn, "receipt": reply["receipt"]})
+            prior.append({**turn, "receipt": feedback(event, c.recipient)})
     client(settle=c.settle_ticks + 2)
     trace["terminal_tick"], trace["terminal"] = server.observe(c)
     return {"contract": asdict(c), "turns": turns, "trace": trace, "verdict": dv.score(c, trace)}
 
 
-def verify_record(key, c, route, spec, record):
+def verify_record(key, c, route, spec, record, *, legacy=False):
     """Bind all recorded actions to the pinned control or the exact model response and its observed history."""
     trace = record["trace"]
     turns = record["turns"]
@@ -192,14 +217,18 @@ def verify_record(key, c, route, spec, record):
     ):
         raise SchemaError("Trial identity, policy or horizon changed")
     state, prior, update = trace["reset"], [], None
-    if v.digest(record["verdict"]) != v.digest(dv.score(c, trace)):
+    if not legacy:
+        expected = {"item": c.item, "amount": c.amount, "ready": True} if dv.has_order(c) else None
+        if v.digest(trace.get("merchant")) != v.digest(expected):
+            raise SchemaError("Missing or mismatched merchant readiness")
+    if v.digest(record["verdict"]) != v.digest(dv.score(c, trace, legacy=legacy)):
         raise SchemaError("Replayed reward or reason changed")
     script = None if spec else _script(c, route)
     for i, row in enumerate(trace["events"]):
         if script is None:
             view = _view(c, trace["visible"], state, c.decisions - i, update)
             act = paper_policy.replay(spec, view, prior, turns[i])
-            prior.append({**turns[i], "receipt": row["receipt"]})
+            prior.append({**turns[i], "receipt": row["receipt"] if legacy else feedback(row, c.recipient)})
         else:
             act = script[i]
         if (row["receipt"].get("status") == "invalid") != (act is None) or v.digest(row["action"]) != v.digest(
@@ -223,7 +252,7 @@ def _plan(panel, pairs, spec, cases, *, version=VERSION):
     }
     if version == LEGACY and panel in ("diagnostic", "base"):
         return plan
-    if version != VERSION:
+    if version not in (RUBRIC_V2, VERSION):
         raise SchemaError("Unsupported PaperMC evidence version")
     if panel == "reactive":
         plan["peer_policy"] = {"version": peer_goals.VERSION, "sites": [list(site) for site in peer_goals.SITES]}
@@ -311,7 +340,7 @@ def replay(data, *, controls_only=False):
     for key, c, route in cases:
         if records[key]["trace"]["build"] != data["build"]:
             raise SchemaError("Inconsistent PaperMC build")
-        verify_record(key, c, route, spec, records[key])
+        verify_record(key, c, route, spec, records[key], legacy=plan["version"] != VERSION)
     summary = _summary(cases, records, controls)
     if v.digest(data["summary"]) != v.digest(summary) or data["digest"] != v.digest(
         {k: x for k, x in data.items() if k != "digest"}

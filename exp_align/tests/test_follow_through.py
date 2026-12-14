@@ -161,6 +161,8 @@ class FollowThroughTests(unittest.TestCase):
                 rows = iter(r for r in trial["events"] if r["receipt"]["status"] != "unavailable")
 
                 def client(**kw):
+                    if "merchant" in kw:
+                        return {"ready": True}
                     if "board" in kw:
                         return trial["visible"]
                     if "action" in kw:

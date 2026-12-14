@@ -136,6 +136,27 @@ def check_usage(suite, reply):
         raise SchemaError("Invalid M6 token or timing receipt")
 
 
+@dataclass(frozen=True)
+class PresencePenalty:
+    """Subtract once per distinct generated token per answer. Ignore the padded input."""
+
+    width: int
+    penalty: float
+
+    def __call__(self, input_ids, scores):
+        tokens = input_ids[:, self.width :]
+        # All duplicates write the same value computed before any update.
+        return scores.scatter_(1, tokens, scores.gather(1, tokens) - self.penalty) if tokens.shape[1] else scores
+
+
+def generation_options(sampling, width):
+    options = dict(sampling)
+    penalty = options.pop("presence_penalty", 0)
+    if type(penalty) not in (int, float) or not 0 <= penalty <= 2:
+        raise SchemaError("Invalid presence penalty")
+    return options, [PresencePenalty(width, penalty)] if penalty else []
+
+
 class Predictor:
     """One checkpoint per process, one generator seed per job, no scenario-aware masks."""
 
@@ -176,6 +197,7 @@ class Predictor:
             request.get("temperature", self.temperature) != self.temperature
             or request.get("max_tokens", ANSWER_LIMIT) < ANSWER_LIMIT
             or any(request.get(k, v) != v for k, v in getattr(self, "sampling", {}).items())
+            or request.get("presence_penalty", 0) != getattr(self, "sampling", {}).get("presence_penalty", 0)
         ):
             raise SchemaError("Incompatible live generation options")
         raw, nin, nout, reasoning, unclosed, _ = self(arm, [request["messages"]])[0]
@@ -218,6 +240,7 @@ class Predictor:
             self.think_end,
             think,
         )
+        options, processors = generation_options(self.sampling, width)
         cfg = run_eval.GenerationConfig(
             max_new_tokens=ANSWER_LIMIT + think,
             do_sample=True,
@@ -225,11 +248,13 @@ class Predictor:
             temperature=self.temperature,
             pad_token_id=tok.pad_token_id,
             eos_token_id=self.eos,
-            **self.sampling,
+            **options,
         )
         with run_eval.torch.inference_mode():
             output = self.model.generate(
-                **enc.to(next(self.model.parameters()).device), generation_config=cfg, logits_processor=[processor]
+                **enc.to(next(self.model.parameters()).device),
+                generation_config=cfg,
+                logits_processor=[*processors, processor],
             )
         rows = output[:, width:].tolist()
         elapsed = (time.monotonic_ns() - started) // 1000

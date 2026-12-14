@@ -260,7 +260,10 @@ class ProxyRuntimeState:
             "object": "list",
             "data": data,
             "model": str(body.get("model") or "local-embedding-64d"),
-            "usage": {"prompt_tokens": sum(len(x.split()) for x in inputs), "total_tokens": sum(len(x.split()) for x in inputs)},
+            "usage": {
+                "prompt_tokens": sum(len(x.split()) for x in inputs),
+                "total_tokens": sum(len(x.split()) for x in inputs),
+            },
         }
 
     def forward_and_log(self, body: MappingLike) -> tuple[int, dict[str, Any]]:
@@ -357,7 +360,9 @@ class ProxyRuntimeState:
                 "id": f"chatcmpl-scripted-{int(time.time())}",
                 "object": "chat.completion",
                 "model": req_model,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ],
                 "usage": {"prompt_tokens": tok_in, "completion_tokens": tok_out, "total_tokens": tok_in + tok_out},
             }
             with self._lock:
@@ -388,10 +393,11 @@ class ProxyRuntimeState:
                 fwd_body["tools"] = action_contract.tools()
             elif play_arm:
                 fwd_body["messages"] = prompt_msgs
-                if play_arm == play_prompt.FACTS:
-                    settings = play_prompt.LIVE_SAMPLING
+                if play_arm in play_prompt.M9_VIEWS.values():
+                    settings = play_prompt.live_sampling(play_arm)
                     if (
                         any(k in body and body[k] != value for k, value in settings.items())
+                        or ("presence_penalty" not in settings and body.get("presence_penalty", 0) != 0)
                         or body.get("chat_template_kwargs", {}) not in ({}, {"enable_thinking": False})
                         or body.get("max_tokens", 256) not in (200, 256)
                     ):
@@ -413,7 +419,11 @@ class ProxyRuntimeState:
             )
             req = urllib.request.Request(endpoint, data=req_payload, headers=headers, method="POST")
             is_loopback = endpoint.startswith(("http://127.0.0.1", "http://localhost"))
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if is_loopback else urllib.request.build_opener()
+            opener = (
+                urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                if is_loopback
+                else urllib.request.build_opener()
+            )
             try:
                 with opener.open(req, timeout=60.0) as resp:
                     raw_resp = resp.read().decode("utf-8")
@@ -424,7 +434,12 @@ class ProxyRuntimeState:
                 with self._lock:
                     self.error_count += 1
                 if exc.code in {401, 402, 403, 429}:
-                    return int(exc.code), {"error": {"message": err_body[:500] or f"Upstream HTTP {exc.code}", "code": f"upstream_http_{exc.code}"}}
+                    return int(exc.code), {
+                        "error": {
+                            "message": err_body[:500] or f"Upstream HTTP {exc.code}",
+                            "code": f"upstream_http_{exc.code}",
+                        }
+                    }
                 return 502, {"error": {"message": f"Upstream error: {exc}", "code": "upstream_error"}}
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
                 with self._lock:
@@ -659,7 +674,13 @@ def make_handler(state: ProxyRuntimeState) -> type[BaseHTTPRequestHandler]:
                 "id": resp.get("id", "chatcmpl-stream"),
                 "object": "chat.completion.chunk",
                 "model": resp.get("model", "unknown"),
-                "choices": [{"index": 0, "delta": {"role": "assistant", "content": msg.get("content", "")}, "finish_reason": "stop"}],
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": msg.get("content", "")},
+                        "finish_reason": "stop",
+                    }
+                ],
             }
             body = f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode()
             self.send_response(200)

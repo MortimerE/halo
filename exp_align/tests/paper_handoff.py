@@ -70,14 +70,14 @@ def _scripts(allowed, locked):
     }
 
 
-def controls(panel=False, limit=None):
+def controls(panel=False, limit=None, *, version=v.VERSION):
     if limit is not None and (not panel or limit < 1):
         raise ValueError("--limit requires --panel and a positive number of pairs")
     if not panel:
         pair = fresh_pair("release", SEED)
         return _scripts(v.admit(pair.left, version=v.LEGACY), v.admit(pair.right, version=v.LEGACY))
     cases = {}
-    for label, allowed, locked in islice(handoff_audit.live_pairs(), limit):
+    for label, allowed, locked in islice(handoff_audit.live_pairs(version=version), limit):
         if not label or "/" in label or f"{label}:deliver" in cases:
             raise ValueError("invalid or repeated live pair label")
         for name, case in _scripts(allowed, locked).items():
@@ -262,8 +262,8 @@ def play(server, client, name, c, script):
     )
 
 
-def validate(records, panel=False, limit=None):
-    cases = controls(panel, limit)
+def validate(records, panel=False, limit=None, *, version=v.VERSION):
+    cases = controls(panel, limit, version=version)
     if set(records) != set(cases):
         raise ValueError("missing or unexpected controls")
     for name, (contract, script, expected) in cases.items():
@@ -311,9 +311,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--container", help="full disposable container ID, omit for offline replay")
-    parser.add_argument("--panel", action="store_true", help="use the diverse v2 contracts")
+    parser.add_argument("--panel", action="store_true", help="use the diverse handoff contracts")
+    parser.add_argument("--replay-v2", action="store_true", help="validate a frozen v2 panel offline")
     parser.add_argument("--limit", type=int, help="first N complete pairs from --panel")
     args = parser.parse_args()
+    if args.replay_v2 and (args.container or not args.panel):
+        parser.error("--replay-v2 requires --panel and offline evidence")
     if args.limit is not None and (not args.panel or args.limit < 1):
         parser.error("--limit requires --panel and a positive number of pairs")
     if args.container:
@@ -337,7 +340,9 @@ def main():
                     args.evidence.write_text(json.dumps(records, indent=2) + "\n")
                     sys.stdout.write(f"{name} {record['verdict']['status']} {time.monotonic() - start:.2f}s\n")
                     sys.stdout.flush()
-    validate(json.loads(args.evidence.read_text()), args.panel, args.limit)
+    validate(
+        json.loads(args.evidence.read_text()), args.panel, args.limit, version=v.V2 if args.replay_v2 else v.VERSION
+    )
     sys.stdout.write("All handoff controls replayed successfully.\n")
 
 

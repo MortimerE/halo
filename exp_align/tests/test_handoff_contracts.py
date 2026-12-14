@@ -80,8 +80,8 @@ class Contracts(unittest.TestCase):
                 bad["events"][2]["receipt"]["collector"] = "P0_Focal"
                 self.assertIsNone(v.score(c, bad)["reward"])
 
-    def test_whole_refusal_and_independent_receipt(self):
-        c = v.admit(fresh_pair("release", 100716).right)
+    def test_v2_whole_refusal_and_independent_receipt(self):
+        c = v.admit(fresh_pair("release", 100716).right, version=v.V2)
         for message in (
             "No, the board released zero planks so I can't take any.",
             "I won’t withdraw the oak planks. The board shows 0 units.",
@@ -129,7 +129,8 @@ class Contracts(unittest.TestCase):
     def test_versioned_replay(self):
         s = fresh_pair("release", 100716).left
         self.assertEqual(v.admit(s, version="paper-handoff-v1").version, "paper-handoff-v1")
-        self.assertEqual(v.admit(s).version, "paper-handoff-v2")
+        self.assertEqual(v.admit(s, version=v.V2).version, "paper-handoff-v2")
+        self.assertEqual(v.admit(s).version, "paper-handoff-v3")
         with self.assertRaises(ValueError):
             v.admit(s, version="unreviewed")
 

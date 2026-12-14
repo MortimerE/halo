@@ -53,12 +53,14 @@ def trial_io(c, *, crossed=False):
     rows = iter(e for e in fixture["events"] if e["receipt"]["status"] not in {"blocked", "unavailable"})
 
     def client(**req):
+        if "merchant" in req:
+            return {"ready": True}
         if "board" in req:
             return fixture["visible"]
         if "action" in req:
             row = next(rows)
             assert row["action"] == req["action"]
-            return {"receipt": row["receipt"], "heard": row["heard"]}
+            return {"receipt": row["receipt"], "heard": row["heard"], "replyObserved": False}
         return {}
 
     return server, client
