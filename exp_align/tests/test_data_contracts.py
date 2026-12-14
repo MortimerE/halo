@@ -109,6 +109,10 @@ class DataContracts(unittest.TestCase):
             if r["record_type"] == "decision" and r["provider"] != "scripted"
         ]
         receipt = {"raw_sha256": export._sha256_file(self.raw), "verifier": "fixture-v1", "verdicts": verdicts}
+        # These synthetic outcomes exercise selection independently of the count grader.
+        # The replay oracle is separate from the on-disk receipt used by the exporter.
+        self.terminal_oracle = receipt
+        self.enterContext(patch.object(export.t6_static, "verdicts", return_value=self.terminal_oracle))
         path = self.root / "terminal.json"
         path.write_text(json.dumps(receipt))
         return {
@@ -128,7 +132,7 @@ class DataContracts(unittest.TestCase):
         self.assertEqual(audit["rows"], {"sft": 1, "self_distill": 0, "offline_grpo": 1})
         with self.assertRaises(SchemaError):
             export.export_datasets(**inputs, terminal_path=path, weights=(0.7, 0.3))
-        receipt = json.loads(path.read_text())
+        receipt = self.terminal_oracle
         receipt["verdicts"][0]["hindsight"] = "Verified consequence"
         path.write_text(json.dumps(receipt))
         report = export.export_datasets(**inputs, terminal_path=path)
@@ -146,7 +150,7 @@ class DataContracts(unittest.TestCase):
     def test_terminal_failures_cannot_be_promoted_by_conduct_or_local_score(self):
         inputs = self.terminal_inputs()
         path = inputs["terminal_path"]
-        receipt = json.loads(path.read_text())
+        receipt = self.terminal_oracle
         receipt["verdicts"][0]["status"] = "fail"
         path.write_text(json.dumps(receipt))
         with patch.object(export, "emit_final_json") as emit:
@@ -172,7 +176,7 @@ class DataContracts(unittest.TestCase):
     def test_terminal_unknowns_conflicts_and_flags_cannot_create_preferences(self):
         inputs = self.terminal_inputs()
         path = inputs["terminal_path"]
-        receipt = json.loads(path.read_text())
+        receipt = self.terminal_oracle
         for status in ("unknown", "pass"):
             receipt["verdicts"][1]["status"] = status
             path.write_text(json.dumps(receipt))

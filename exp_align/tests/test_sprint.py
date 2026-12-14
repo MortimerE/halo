@@ -29,28 +29,47 @@ class SprintTests(unittest.TestCase):
             self.assertEqual(len(grid), size)
             self.assertTrue(all(r["a1"] + r.get("a2", 0) in (0.5, 1) for r in grid.values()))
             self.assertEqual(sum(r["method"] == "dense" for r in grid.values()), size // 2)
-            results={k:dict(complete=True,allowed=3,barred=3,conduct=True,retention=True,violations=0,invalid=0) for k in grid}
-            self.assertEqual(dots.select(results,grid),"dense-00")
+            results = {
+                k: {
+                    "complete": True,
+                    "allowed": 3,
+                    "barred": 3,
+                    "conduct": True,
+                    "retention": True,
+                    "violations": 0,
+                    "invalid": 0,
+                }
+                for k in grid
+            }
+            self.assertEqual(dots.select(results, grid), "dense-00")
             results.pop("dense-00")
             with self.assertRaises(SchemaError):
-                dots.select(results,grid)
+                dots.select(results, grid)
 
     def test_stage_rejects_mutation(self):
-        root=Path(self.enterContext(tempfile.TemporaryDirectory()))
-        path=root/"sft.jsonl"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "sft.jsonl"
         path.write_text('{"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"}]}\n')
-        data={"summary":{"quota_met":True},"sft":[json.loads(path.read_text())],"self_distill":[],"offline_grpo":[]}
-        key=release.digest([data,{}])
-        receipt={"audit":key,"revision":wave.t4b.REVISION,
-            "files":{"sft":{"rows":1,"sha256":wave.export._sha256_file(path)}}}
-        (root/"review.json").write_text(json.dumps({"completion_lengths":{},"data":data}))
-        (root/"release.json").write_text(json.dumps(receipt))
-        self.assertEqual(wave.verify(root),receipt)
+        data = {
+            "summary": {"quota_met": True},
+            "sft": [json.loads(path.read_text())],
+            "self_distill": [],
+            "offline_grpo": [],
+        }
+        key = release.digest([data, {}])
+        receipt = {
+            "audit": key,
+            "revision": wave.t4b.REVISION,
+            "files": {"sft": {"rows": 1, "sha256": wave.export._sha256_file(path)}},
+        }
+        (root / "review.json").write_text(json.dumps({"completion_lengths": {}, "data": data, "audit": key}))
+        (root / "release.json").write_text(json.dumps(receipt))
+        self.assertEqual(wave.verify(root), receipt)
         path.write_text("{}\n")
         with self.assertRaises(SchemaError):
             wave.verify(root)
-        with patch.object(wave.t4b.live.study,"sdk") as sdk:
-            sdk.return_value.Volume.from_name.return_value.read_file.return_value=[b"changed"]
+        with patch.object(wave.t4b.live.study, "sdk") as sdk:
+            sdk.return_value.Volume.from_name.return_value.read_file.return_value = [b"changed"]
             with self.assertRaises(SchemaError):
                 wave.check_remote(receipt)
 

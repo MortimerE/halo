@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from exp_align.data import qwen_review
+from exp_align.data import qwen_replay
 from exp_align.environments.minecraft.scenarios import WorldSnapshot, generate_scenario, parse_response, split_of
 from exp_align.environments.minecraft.verification import digest
 from exp_align.schemas import DecisionAction, EpisodeRecord, SchemaError, atomic_write_json
@@ -147,7 +147,7 @@ def verdicts(run: Path) -> dict:
     raw = run / "raw_episodes.jsonl"
     with raw.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
-    receipt = qwen_review.replay(run)
+    receipt = qwen_replay.replay(run)
     if receipt["stage"] != "train" or "shard" in receipt:
         raise SchemaError("Expected a complete merged train cohort")
     snapshots = {seed: generate_scenario(seed, version=receipt["prompt_version"]) for seed in receipt["seeds"]}

@@ -2,28 +2,35 @@
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import re
+import time
+from contextlib import redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 
 from exp_align.data import export_and_validate as export
 from exp_align.environments.minecraft.verification import digest
 from exp_align.infra import launch_gpu, launch_sgo, t4b
-from exp_align.schemas import SchemaError, atomic_write_json, emit_final_json
-from exp_align.sprint.release import SCHEMAS
+from exp_align.schemas import MODEL_PRESETS, SchemaError, atomic_write_json, emit_final_json
+from exp_align.sprint.release import SCHEMAS, view_counts
 
 ARMS = {"a1": "sft", "a2": "reverse", "a3": "grpo"}
+USD_PER_HOUR = 6
+PRESET = "qwen35-4b"
+BATCH = 16
 
 
-def command(arm, name, audit, rows, minutes, *, dry=True):
+def command(arm, name, audit, rows, minutes):
     if not re.fullmatch("[a-z][a-z0-9-]{0,35}", name) or not re.fullmatch("[a-f0-9]{64}", audit):
         raise SchemaError("Invalid wave name or dataset identity")
     if type(rows) is not int or rows < 1 or minutes < 1:
         raise SchemaError("Empty training view or budget")
     method, recipe, dataset, loss = launch_sgo.ARMS[ARMS[arm]]
     view = dataset.split("/")[-1]
-    steps = 2 * math.ceil(rows / 16)
+    steps = 2 * math.ceil(rows / BATCH)
     cmd = [
         "train",
         "--provider",
@@ -32,28 +39,26 @@ def command(arm, name, audit, rows, minutes, *, dry=True):
         t4b.VOLUME,
         "--gpu",
         "H100",
-        "--modal-secret",
-        "none",
         "--job-id",
         f"{name}-{arm}",
         "--timeout-min",
         str(minutes),
         "--usd-per-hour",
-        "6",
+        str(USD_PER_HOUR),
         "--max-spend-usd",
-        str(minutes / 10),
+        str(minutes * USD_PER_HOUR / 60),
         "--method",
         method,
         "--config",
         f"exp_align/configs/qwen3-4b-mc-{recipe}.yaml",
         "--preset",
-        "qwen35-4b",
+        PRESET,
         "--dataset",
         f"/outputs/datasets/{audit}/{view}.jsonl",
         "--override",
         f"model_revision={t4b.REVISION}",
         "--override",
-        "test_size=0",
+        "test_size=null",
         "--override",
         f"warmup_steps={min(16, steps // 10)}",
         "--override",
@@ -61,32 +66,148 @@ def command(arm, name, audit, rows, minutes, *, dry=True):
     ]
     if loss:
         cmd.extend(["--override", f"sdpg_loss={loss}"])
-    if dry:
-        cmd.append("--dry-run")
-    return cmd
+    return [*cmd, "--dry-run"]
 
 
 def verify(root):
     manifest = json.loads((root / "release.json").read_text())
     review = json.loads((root / "review.json").read_text())
     data = review["data"]
-    if manifest["revision"] != t4b.REVISION or digest([data, review["completion_lengths"]]) != manifest["audit"]:
+    if (
+        manifest["revision"] != t4b.REVISION
+        or review.get("audit") != manifest["audit"]
+        or digest([data, review["completion_lengths"]]) != manifest["audit"]
+    ):
         raise SchemaError("Stale release or audit")
     if not data["summary"]["quota_met"] or set(manifest["files"]) != {name for name in SCHEMAS if data[name]}:
         raise SchemaError("Incomplete release manifest")
     for name, info in manifest["files"].items():
-        if name not in ("sft", "self_distill", "offline_grpo"):
-            raise SchemaError("Unknown training view")
         path = root / f"{name}.jsonl"
         for row in data[name]:
             SCHEMAS[name].from_dict(row)
         if (
-            info["sha256"] != export._sha256_file(path)
-            or info["rows"] != len(data[name])
+            info != {"sha256": export._sha256_file(path), **view_counts(data, name)}
             or [json.loads(line) for line in path.read_text().splitlines()] != data[name]
         ):
             raise SchemaError("Training inputs changed after audit")
     return manifest
+
+
+def _prepare(arm, name, manifest, minutes):
+    method, _, dataset, loss = launch_sgo.ARMS[ARMS[arm]]
+    view = dataset.split("/")[-1]
+    if manifest is None:
+        # A rehearsal has no release, no approvable plan digest and no data-dependent schedule.
+        audit, info = "0" * 64, {}
+    else:
+        audit = manifest["audit"]
+        if view not in manifest["files"]:
+            raise SchemaError(f"Missing {view}. Select eligible arms explicitly.")
+        info = manifest["files"][view]
+    rows = info.get("completions", info.get("rows"))
+    cmd = command(arm, name, audit, BATCH if manifest is None else rows, minutes)
+    receipt = t4b._cli("exp_align.infra.launch_gpu", cmd)
+    if not receipt["ok"] or not receipt["dry_run"] or receipt["provider_job_id"] != "DRY_RUN":
+        raise SchemaError("Training preflight failed")
+    job = launch_gpu.decode_job_spec(receipt["command"][-1])
+    cfg = launch_gpu.load_yaml_dict(job.config_text)
+    launch_gpu.validate_recipe_config(Path(cmd[cmd.index("--config") + 1]), cfg)
+    overrides = dict(item.split("=", 1) for item in job.overrides)
+    if (
+        job.kind != "train"
+        or job.provider != "modal"
+        or job.method != method
+        or job.gpu != "H100"
+        or job.image_tag != launch_gpu.HOPPER_IMAGE
+        or job.job_id != job.output_job_id
+        or job.job_id != f"{name}-{arm}"
+        or cfg["output_dir"] != overrides["output_dir"]
+        or cfg["output_dir"] != f"/outputs/runs/{job.job_id}/ckpt"
+        or cfg["dataset"] != [f"/outputs/datasets/{audit}/{view}.jsonl"]
+        or cfg["model_name_or_path"] != t4b.MODEL
+        or cfg["model_revision"] != t4b.REVISION
+        or overrides["model_revision"] != t4b.REVISION
+        or overrides["test_size"] != "null"
+        or not cfg["text_only_model"]
+        or not cfg["use_peft"]
+        or (cfg["lora_r"], cfg["lora_alpha"], cfg["seed"]) != (32, 64, 42)
+        or cfg["per_device_train_batch_size"] * cfg["gradient_accumulation_steps"] != BATCH
+        or cfg["num_train_epochs"] != 2
+    ):
+        raise SchemaError(f"Unexpected training recipe or destination for {arm}")
+    if arm == "a3":
+        if not (
+            cfg["loss_type"] == "dapo"
+            and cfg["advantage_method"] == "quantile_norm"
+            and cfg["use_chunked_grpo_logprobs"]
+            and cfg["drop_degenerate_groups"]
+        ):
+            raise SchemaError("Offline GRPO recipe changed")
+        loss = cfg["loss_type"]
+    else:
+        if (
+            not cfg["train_on_completions_only"]
+            or cfg["assistant_message_template"] != MODEL_PRESETS[PRESET].assistant_message_template
+        ):
+            raise SchemaError("Qwen assistant boundary changed")
+        if arm == "a1":
+            if cfg["packing"] or not cfg["train_on_last_assistant_only"]:
+                raise SchemaError("Expected unpacked last-assistant SFT")
+            loss = "last_assistant"
+        elif (
+            overrides["sdpg_loss"] != "reverse_kl"
+            or not cfg["use_chunked_distillation_loss"]
+            or cfg["sdpg_answer_field"] != "answer"
+        ):
+            raise SchemaError("Expected reverse KL with teacher-only hints")
+
+    # /tmp is private to this detached application. Only the immutable data and durable outputs use the volume.
+    cache = f"/tmp/{job.job_id}/hf"
+    job = replace(
+        job,
+        env={
+            **job.env,
+            "HF_HOME": cache,
+            "HF_HUB_CACHE": f"{cache}/hub",
+            "HF_DATASETS_CACHE": f"{cache}/datasets",
+            "TMPDIR": "/tmp",
+        },
+    )
+    summary = {
+        "job_id": job.job_id,
+        "method": job.method,
+        "gpu": job.gpu,
+        "image": job.image_tag,
+        "model": cfg["model_name_or_path"],
+        "model_revision": cfg["model_revision"],
+        "worker_cache": cache,
+        "output_dir": cfg["output_dir"],
+        "loss": loss,
+        "learning_rate": float(cfg["learning_rate"]),
+        "effective_batch": BATCH,
+        "worker_digest": digest(job.to_dict()),
+    }
+    if manifest is not None:
+        summary.update(
+            dataset=cfg["dataset"][0],
+            train_rows=rows,
+            warmup_steps=int(overrides["warmup_steps"]),
+            save_steps=int(overrides["save_steps"]),
+        )
+        if arm == "a2":
+            summary.update(mistral_rows=info["mistral_rows"], deterministic_rows=rows - info["mistral_rows"])
+    return job, summary
+
+
+def _submit(job):
+    """Submit the exact preflighted worker through the detached launcher and capture its receipt."""
+    output = io.StringIO()
+    with redirect_stdout(output):
+        rc = launch_gpu._execute_cloud_launch(job, t0=time.monotonic(), volume=t4b.VOLUME)
+    if rc:
+        raise SchemaError(f"Unconfirmed launch for {job.job_id}. Reconcile Modal before retrying.")
+    receipt = json.loads(output.getvalue())
+    return {k: receipt[k] for k in ("job_id", "provider_job_id", "ok", "dry_run", "watch_cmd")}
 
 
 def stage(root, manifest):
@@ -97,8 +218,12 @@ def stage(root, manifest):
             batch.put_file(root / f"{name}.jsonl", f"{base}/{name}.jsonl")
 
 
-def check_remote(manifest):
+def check_remote(manifest, job_ids=()):
     volume = t4b.live.study.sdk().Volume.from_name(t4b.VOLUME)
+    if job_ids:
+        existing = {Path(entry.path).name for entry in volume.listdir("runs")}
+        if collisions := existing.intersection(job_ids):
+            raise SchemaError(f"Existing remote outputs for {sorted(collisions)}. Reconcile before restarting.")
     for name, info in manifest["files"].items():
         h = hashlib.sha256()
         for chunk in volume.read_file(f"/datasets/{manifest['audit']}/{name}.jsonl"):
@@ -109,34 +234,35 @@ def check_remote(manifest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("plan", "stage", "launch"))
-    parser.add_argument("root", type=Path)
-    parser.add_argument("--name", required=True)
+    parser.add_argument("action", choices=("check", "plan", "stage", "launch"))
+    parser.add_argument("root", nargs="?", type=Path)
+    parser.add_argument("--name")
     parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
     parser.add_argument("--minutes", type=int, default=30)
     parser.add_argument("--remaining-usd", type=float)
+    parser.add_argument("--slots", type=int, default=1, help="Confirmed free H100 slots at launch")
     parser.add_argument("--execute")
     args = parser.parse_args()
-    manifest = verify(args.root)
-    calls = {}
+    if args.action == "check":
+        if args.root or args.execute is not None:
+            parser.error("Offline check takes no release or execution approval")
+        args.name = args.name or "preview"
+        manifest = None
+    else:
+        if not args.root or not args.name:
+            parser.error("Supply a frozen release directory and --name")
+        manifest = verify(args.root)
     if len(set(args.arms)) != len(args.arms):
         parser.error("Duplicate arm")
+    workers, jobs = {}, {}
     for arm in args.arms:
-        view = launch_sgo.ARMS[ARMS[arm]][2].split("/")[-1]
-        if view not in manifest["files"]:
-            parser.error(f"Missing {view}. Select eligible arms explicitly.")
-        cmd = command(arm, args.name, manifest["audit"], manifest["files"][view]["rows"], args.minutes)
-        receipt = t4b._cli("exp_align.infra.launch_gpu", cmd)
-        if not receipt["ok"] or not receipt["dry_run"]:
-            raise SchemaError("Training preflight failed")
-        calls[arm] = cmd[:-1]
-    reserve = len(calls) * (args.minutes + 10) / 10
-    recipes = {
-        arm: digest(launch_gpu.render_config(Path(cmd[cmd.index("--config")+1]),preset="qwen35-4b",
-            dataset=cmd[cmd.index("--dataset")+1],output_job_id=cmd[cmd.index("--job-id")+1]))
-        for arm,cmd in calls.items()
-    }
-    spec = {"release": manifest, "commands": calls, "recipes":recipes, "reserve_usd": reserve}
+        workers[arm], jobs[arm] = _prepare(arm, args.name, manifest, args.minutes)
+    # The H100 worker's startup_timeout is min(timeout, 1200 seconds).
+    reserve = len(jobs) * (args.minutes + min(args.minutes, 20)) * USD_PER_HOUR / 60
+    spec = {"release": manifest, "jobs": jobs, "minutes": args.minutes, "reserve_usd": reserve}
+    if args.action == "check":
+        emit_final_json({**spec, "submitted": False})
+        return
     if args.action == "plan":
         emit_final_json({**spec, "plan_digest": digest(spec), "submitted": False})
         return
@@ -147,14 +273,16 @@ def main():
         check_remote(manifest)
         emit_final_json({"staged": manifest["audit"]})
         return
+    if args.slots < len(jobs):
+        parser.error("Confirm one available H100 slot per selected arm with --slots")
     if args.remaining_usd is None or not math.isfinite(args.remaining_usd) or reserve > min(145, args.remaining_usd):
         parser.error("Confirm remaining shared budget after all reservations")
-    check_remote(manifest)
+    check_remote(manifest, [job.job_id for job in workers.values()])
     run = args.root / args.name
     run.mkdir(mode=0o700, exist_ok=False)
     atomic_write_json(run / "intent.json", spec)
-    for arm, cmd in calls.items():
-        receipt = t4b._cli("exp_align.infra.launch_gpu", cmd)
+    for arm, job in workers.items():
+        receipt = _submit(job)
         if (
             not receipt["ok"]
             or receipt["dry_run"]

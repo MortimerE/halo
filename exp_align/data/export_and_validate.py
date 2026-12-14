@@ -26,6 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from exp_align.data import t6_static  # noqa: E402
 from exp_align.data.eligibility import (  # noqa: E402
     GOLDILOCKS_MAX_RATE,
     GOLDILOCKS_MIN_GROUP_SIZE,
@@ -77,8 +78,8 @@ ANSWER_TEMPLATE: Final = "{canonical} | outcome: delayed={delayed} reward={rewar
 # Room for the action JSON, its outcome and the scenario's hindsight sentence (<= 240 chars) without clipping.
 ANSWER_MAX_CHARS: Final = 800
 TERMINAL_HELP: Final = (
-    "T6 verifier JSON with raw_sha256, verifier version and a verdicts list. Each model decision needs "
-    "sample_id, status (pass, fail or unknown) and evidence reference. Optional verified hindsight is for passes only."
+    "T6 snapshot verdicts must exactly match deterministic replay. Keep raw_episodes.jsonl, cohort.json "
+    "and mining_result.json together in the original run directory. Use mixed release for PaperMC."
 )
 DEFAULT_HINT_TEMPLATE: Final = (
     "\n[Hint] The correct answer is: {answer}. Do NOT state that you were given the answer.\n"
@@ -194,8 +195,8 @@ def _is_flagged(wc_score: float, *, uses_checklist: bool) -> bool:
     return wc_score < 1.0
 
 
-def _terminal_receipts(path: Path, raw_sha: str, nodes: Mapping) -> tuple[dict, dict]:
-    """Bind independently verified decision outcomes to one exact, immutable collection."""
+def _terminal_receipts(path: Path, run: Path, raw_sha: str, nodes: Mapping) -> tuple[dict, dict]:
+    """Check both the collection identity and the meaning of every supplied verdict."""
     data = path.read_bytes()
     receipt = json.loads(data)
     if not isinstance(receipt, dict) or receipt.get("raw_sha256") != raw_sha:
@@ -218,6 +219,14 @@ def _terminal_receipts(path: Path, raw_sha: str, nodes: Mapping) -> tuple[dict, 
         grades[uid] = entry
     if len(attempts) != len(grades) or set(attempts) != grades.keys():
         raise SchemaError("Terminal verdicts must cover exactly the model attempts, including unknowns")
+    # A raw digest binds the attempts, but says nothing about the labels attached to them.
+    # Never let an untrusted verifier name select a weaker check.
+    try:
+        expected = t6_static.verdicts(run)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise SchemaError(f"Cannot replay the original T6 snapshot cohort: {exc}") from exc
+    if receipt != expected:
+        raise SchemaError("Supplied terminal verdicts differ from deterministic replay")
     return grades, {"verifier": verifier, "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -329,7 +338,9 @@ def export_datasets(
     by_node, excluded_scripted = _read_model_nodes(raw_path)
     if not by_node:
         raise SchemaError("No eligible model decisions from snapshots or verified live episodes")
-    terminal, provenance_info = _terminal_receipts(terminal_path, raw_sha, by_node) if terminal_path else ({}, {})
+    terminal, provenance_info = (
+        _terminal_receipts(terminal_path, raw_path.parent, raw_sha, by_node) if terminal_path else ({}, {})
+    )
 
     stats = {
         "excluded_scripted": excluded_scripted,

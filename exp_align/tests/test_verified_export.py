@@ -146,6 +146,62 @@ class VerifiedExport(unittest.TestCase):
         with self.assertRaises(SchemaError):
             t6_mix.build([(self.run, self.terminal)], [])
 
+    def test_standalone_replays_before_audit_or_export(self):
+        self.collect([self.good, *([self.miss] * 5)])
+        original = self.terminal.read_bytes()
+        raw = self.run / "raw_episodes.jsonl"
+        scored, _ = qwen_review.verify_grading(self.run)
+        for field in ("status", "evidence", "hindsight", "verifier"):
+            receipt = json.loads(original)
+            if field == "status":
+                for entry in receipt["verdicts"]:
+                    entry["status"] = "pass" if entry["status"] == "fail" else "fail"
+                    entry.pop("hindsight", None)
+            elif field == "verifier":
+                receipt["verifier"] = "unrecognized-v1"
+            else:
+                receipt["verdicts"][0][field] = "unrelated assertion"
+            self.terminal.write_text(json.dumps(receipt))
+            for audit in (True, False):
+                with self.subTest(field=field, audit=audit), self.assertRaisesRegex(SchemaError, "replay"):
+                    export.export_datasets(
+                        raw_path=raw,
+                        scored_path=scored,
+                        scoring_config=qwen_review.CONFIG,
+                        terminal_path=self.terminal,
+                        out_dir=self.out,
+                        audit_only=audit,
+                    )
+        self.assertFalse(self.out.exists())
+        with self.assertRaisesRegex(SchemaError, "replay"):
+            self.review()
+        self.assertFalse((self.run / "review.json").exists())
+        self.terminal.write_bytes(original)
+        self.assertEqual(self.review()["exported"], {"sft": 1, "self_distill": 1, "offline_grpo": 1})
+
+    def test_export_cli_refuses_detached_verdicts_without_replay_inputs(self):
+        self.collect([self.good, *([self.miss] * 5)])
+        scored, _ = qwen_review.verify_grading(self.run)
+        raw = self.root / "raw_episodes.jsonl"
+        raw.write_bytes((self.run / raw.name).read_bytes())
+        args = [
+            "export",
+            "--raw",
+            str(raw),
+            "--scored",
+            str(scored),
+            "--scoring-config",
+            str(qwen_review.CONFIG),
+            "--terminal-verdicts",
+            str(self.terminal),
+            "--out-dir",
+            str(self.out),
+        ]
+        with patch.object(export, "emit_final_json") as emit:
+            self.assertEqual(export._main(args), 2)
+        self.assertIn("replay", emit.call_args.args[0]["error"])
+        self.assertFalse(self.out.exists())
+
     def test_valid_shape_cannot_hide_replaced_targets_or_provenance(self):
         self.collect([self.good, *([self.miss] * 5)])
         self.review()

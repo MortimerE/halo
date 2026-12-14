@@ -107,6 +107,10 @@ def lengths(data, tokenizer):
                 )
                 qwen_mining.check_template(conversation, prefix, preset="qwen35-4b")
                 ids = tokenizer.encode(prefix, add_special_tokens=False)
+                if name == "offline_grpo":
+                    # Halo strips the rendered history without a generation prompt, then encodes each suffix alone.
+                    history = tokenizer.apply_chat_template(conversation, tokenize=False, add_generation_prompt=False)
+                    history_ids = tokenizer.encode(history, add_special_tokens=False)
                 for completion in completions:
                     rendered = tokenizer.apply_chat_template(
                         [*conversation, *completion], tokenize=False, add_generation_prompt=False
@@ -118,12 +122,27 @@ def lengths(data, tokenizer):
                     ):
                         raise SchemaError(f"{name} training and serving assistant boundaries disagree")
                     if name == "offline_grpo":
-                        if len(ids) > 2304 or len(full) - len(ids) > 256:
+                        suffix = tokenizer.encode(rendered[len(history) :], add_special_tokens=False)
+                        if not rendered.startswith(history) or history_ids + suffix != full:
+                            raise SchemaError("GRPO training tokens differ from the sampled context")
+                        if len(history_ids) > 2304 or len(suffix) > 256:
                             raise SchemaError("GRPO truncation")
+                        sizes.append(len(suffix))
                     elif len(full) > (2560 if name == "sft" else 3072 - 64):
                         raise SchemaError(f"{name} truncation")
-                    sizes.append(len(full) - len(ids))
+                    else:
+                        sizes.append(len(full) - len(ids))
             counts[name].append(sizes)
+    return counts
+
+
+def view_counts(data, name):
+    """Count training examples after Halo expands each intact GRPO group."""
+    counts = {"rows": len(data[name])}
+    if name == "offline_grpo":
+        counts["completions"] = sum(len(row["completions"]) for row in data[name])
+    if name == "self_distill":
+        counts["mistral_rows"] = sum(r["status"] == "accepted" for r in data["hint_reviews"])
     return counts
 
 
@@ -171,9 +190,16 @@ def main():
             with path.open("x") as handle:
                 for row in result[name]:
                     handle.write(json.dumps(row, allow_nan=False) + "\n")
-            files[name] = {"sha256": export._sha256_file(path), "rows": len(result[name])}
+            files[name] = {"sha256": export._sha256_file(path), **view_counts(result, name)}
         atomic_write_json(out / "release.json", {"audit": key, "files": files, "revision": t4b.REVISION})
-    emit_final_json({"audit": key, "rows": result["summary"]["selected_views"], "frozen": args.action == "freeze"})
+    emit_final_json(
+        {
+            "audit": key,
+            "rows": result["summary"]["selected_views"],
+            "mistral_rows": view_counts(result, "self_distill")["mistral_rows"],
+            "frozen": args.action == "freeze",
+        }
+    )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Manual A0 handoff. Only 'launch' submits jobs. A partial submission never auto-retries."""
+"""Manual A0 handoff. Only launch and recover-static submit jobs. Neither auto-retries."""
 
 import argparse
 import json
@@ -86,8 +86,7 @@ def submission(job, *, dry):
         "6",
         "--max-spend-usd",
         "3",
-        "--modal-secret",
-        "none",
+        # Let the host and the remote module import register the same default dependencies.
         "--script",
         "exp_align/eval/run_eval.py",
         *[f"--arg={a}" for a in arguments(job)],
@@ -142,15 +141,90 @@ def launch(remaining):
     spec = preflight()
     if spec != json.loads((STATIC / "preflight.json").read_text()):
         raise SchemaError("Changed plan. Run check and inspect before submitting.")
+    _submit_static(STATIC, spec)
+    live.launch(live.DEFAULT_OUT, remaining - STATIC_RESERVE, "B-report")
+
+
+def _submit_static(directory, plan, *, parent=None):
     job = "t4b-a0-" + uuid.uuid4().hex[:16]
-    with (STATIC / "intent.json").open("x") as handle:
-        json.dump({"job": job, "plan": spec}, handle)
-    emit_final_json({"static_job": job, "receipt_dir": str(STATIC)})
+    intent = {"job": job, "plan": plan}
+    if parent is not None:
+        intent["parent"] = parent
+    with (directory / "intent.json").open("x") as handle:
+        json.dump(intent, handle)
+    emit_final_json({"static_job": job, "receipt_dir": str(directory)})
     result = submission(job, dry=False)
     receipt = {key: result[key] for key in ("job_id", "provider_job_id", "watch_cmd", "hb_sync_cmd")}
-    atomic_write_json(STATIC / "launch.json", receipt)
+    atomic_write_json(directory / "launch.json", receipt)
     emit_final_json(receipt)
-    live.launch(live.DEFAULT_OUT, remaining - STATIC_RESERVE, "B-report")
+
+
+def check_remote(app_id, apps, paths):
+    """Zero tasks on a detached app is not a terminal state."""
+    original = [app for app in apps if app["app_id"] == app_id]
+    if (
+        len(original) != 1
+        or original[0]["state"] != "stopped"
+        or not original[0]["stopped_at"]
+        or int(original[0]["tasks"])
+    ):
+        raise SchemaError(f"Original static app {app_id} has not been confirmed stopped")
+    if any(app["description"] == "exp-align" and not app["stopped_at"] for app in apps):
+        raise SchemaError("An active exp-align app could be another static submission. Inspect Modal first.")
+    if any(Path(path).name.startswith("t4b-a0-") for path in paths):
+        raise SchemaError("Existing static T4b data on the volume. Inspect before recovery.")
+
+
+def confirm_stopped(app_id):
+    apps = json.loads(subprocess.check_output(["modal", "app", "list", "--json"], text=True))
+    volume = live.study.sdk().Volume.from_name(VOLUME)
+    paths = [entry.path for directory in ("/", "runs") for entry in volume.listdir(directory)]
+    check_remote(app_id, apps, paths)
+
+
+def active_attempt():
+    """Follow at most one replacement and bind it to the untouched original receipt."""
+    intent, receipt = live.read(STATIC, "intent"), live.read(STATIC, "launch")
+    if receipt["job_id"] != intent["job"] or not receipt.get("provider_job_id"):
+        raise SchemaError("Missing or mismatched original T4b receipt")
+    recovery = STATIC / "recovery"
+    if not recovery.exists():
+        return intent, receipt
+    child, result = live.read(recovery, "intent"), live.read(recovery, "launch")
+    if (
+        child["parent"] != receipt
+        or child["plan"] != intent["plan"]
+        or child["job"] == intent["job"]
+        or child["job"] != result["job_id"]
+        or not result.get("provider_job_id")
+        or result["provider_job_id"] == receipt["provider_job_id"]
+    ):
+        raise SchemaError("Mismatched static recovery lineage")
+    return child, result
+
+
+def recover_static(remaining, *, dry=False):
+    if not dry and (remaining is None or not math.isfinite(remaining) or remaining < STATIC_RESERVE):
+        raise SchemaError("Confirm at least $4 remaining for static recovery")
+    if any((STATIC / name).exists() for name in ("recovery", "results", "final_status.json")):
+        raise SchemaError("Existing recovery attempt or local static evidence. Do not resubmit.")
+    intent, receipt = active_attempt()
+    plan = intent["plan"]
+    if (
+        plan != live.read(STATIC, "preflight")
+        or plan["live"] != live.load_receipt(live.DEFAULT_OUT)["plan"]
+        or plan["live"] != live.plan()
+        or plan["static"] != static_plan("todo")
+    ):
+        raise SchemaError("Original frozen T4b plan or live receipt changed")
+    submission("t4b-a0-preflight", dry=True)
+    confirm_stopped(receipt["provider_job_id"])
+    if dry:
+        emit_final_json({"ready": True, "submitted": False, "parent": intent["job"], "reserve_usd": STATIC_RESERVE})
+        return
+    directory = STATIC / "recovery"
+    directory.mkdir(exist_ok=False)
+    _submit_static(directory, plan, parent=receipt)
 
 
 def check_shard(panel, seed):
@@ -203,8 +277,7 @@ def verify_static():
 
 def verify():
     """Both reports must descend from the same preflight and the intended jobs."""
-    intent = json.loads((STATIC / "intent.json").read_text())
-    receipt = json.loads((STATIC / "launch.json").read_text())
+    intent, receipt = active_attempt()
     status = json.loads((STATIC / "final_status.json").read_text())
     if (
         receipt["job_id"] != intent["job"]
@@ -221,7 +294,7 @@ def verify():
 
 
 def fetch_static():
-    intent = json.loads((STATIC / "intent.json").read_text())
+    intent, _ = active_attempt()
     job = intent["job"]
     validate(intent["plan"]["static"], "todo")
     volume = live.study.sdk().Volume.from_name(VOLUME)
@@ -248,7 +321,12 @@ def fetch_static():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "launch", "fetch", "verify"), nargs="?", default="check")
+    parser.add_argument(
+        "action",
+        choices=("check", "launch", "check-recovery", "recover-static", "fetch", "verify"),
+        nargs="?",
+        default="check",
+    )
     parser.add_argument("--remaining-usd", type=float)
     args = parser.parse_args()
     os.umask(0o077)
@@ -267,6 +345,8 @@ def main():
             )
         elif args.action == "launch":
             launch(args.remaining_usd)
+        elif args.action in ("check-recovery", "recover-static"):
+            recover_static(args.remaining_usd, dry=args.action == "check-recovery")
         elif args.action == "fetch":
             try:
                 fetch_static()
