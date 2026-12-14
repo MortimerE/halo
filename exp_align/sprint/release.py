@@ -11,7 +11,7 @@ from exp_align.data import qwen_mining, t6_mix
 from exp_align.environments.minecraft.verification import digest
 from exp_align.infra import t4b
 from exp_align.schemas import OfflineGrpoRow, SchemaError, SelfDistillRow, SftRow, atomic_write_json, emit_final_json
-from exp_align.sprint import explain
+from exp_align.sprint import continuation_release, explain
 
 SCHEMAS = {"sft": SftRow, "self_distill": SelfDistillRow, "offline_grpo": OfflineGrpoRow}
 DISTILL_TOKEN_LIMIT = 3072 - 64
@@ -188,6 +188,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("queue", "audit", "freeze"))
     t6_mix.add_source_arguments(parser)
+    parser.add_argument("--continuations", type=Path, help="Screened continuation pilot delta relative to release 843")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--static-target", type=int, default=t6_mix.STATIC_TARGET)
     parser.add_argument(
@@ -197,7 +198,14 @@ def main():
     parser.add_argument("--approved-audit")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    data = t6_mix.build(args.snapshot, args.paper, static_target=args.static_target, paper_target=args.paper_target)
+    if args.continuations is not None:
+        if args.snapshot or args.paper or args.reviews or args.action == "queue":
+            parser.error("The pinned continuation delta uses its own sources and deterministic hints")
+        data = continuation_release.build(args.continuations)
+    else:
+        data = t6_mix.build(
+            args.snapshot, args.paper, static_target=args.static_target, paper_target=args.paper_target
+        )
     out = args.out
     if args.action == "queue":
         apply(data, [])
@@ -213,6 +221,8 @@ def main():
         raise SchemaError("Audit in the training image with the pinned tokenizer")
     tok = export.AutoTokenizer.from_pretrained(t4b.MODEL, revision=t4b.REVISION, local_files_only=True)
     result = apply(data, reviews, tokenizer=tok)
+    if args.continuations is not None:
+        continuation_release.project(result)
     checks = lengths(result, tok)
     key = digest([result, checks])
     if args.action == "freeze":

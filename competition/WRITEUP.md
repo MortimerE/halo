@@ -10,7 +10,7 @@ A player asks for supplies that someone else has reserved. An assistant reading 
 
 We're building **FWEN (Fine-tuned Weights for an Empathetic Network)** to test that question. We generate paired Minecraft scenarios, run Qwen3.5-4B on both sides and select individual decisions for post-training. Our primary measure of sim-to-text transfer is the change in accuracy on independent text alignment benchmarks. We keep those questions out of training, teacher hints and checkpoint selection.
 
-The base model scored **65.28%** on text alignment. We trained our largest SFT adapter on 618 decisions. The transfer measurement is still pending.
+Base Qwen3.5-4B scored **65.28%** on text alignment. We trained two FWEN adapters on the same 843 Minecraft decisions and a third on 58 prompts with contrasting outcomes. We still need the paired text scores to measure transfer.
 
 | Measurement | Base · Qwen3.5-4B | Post-trained · FWEN |
 |---|---|---|
@@ -91,42 +91,42 @@ In an earlier scoring check, all six replies at seed `100151` reported carrying 
 
 ### Post-training
 
-We mined **8,796 static replies and 1,616 three-turn PaperMC branches**. We verified returns from 37 of 42 workers. The 618-row release draws on all 32 completed live runs and four of five completed static runs. The refusal panel produced no verified passes.
+We mined **8,796 static replies and 1,616 three-turn PaperMC branches**. We verified returns from 37 of 42 workers. Both training sets draw on all 32 completed live runs and four of five completed static runs. The refusal panel produced no verified passes.
 
-| Source | Verified successes in reviewed runs | Eligible decisions | Final training mix |
+| Source | Verified successes in reviewed runs | First 618 | Expanded 843 |
 |---|---:|---:|---:|
-| Static | 2,310 of 6,672 replies | 430 | 206 (33.3%) |
-| PaperMC | 216 of 1,616 branches | 413 | 412 (66.7%) |
+| Static | 2,310 of 6,672 replies | 206 (33.3%) | 430 (51.0%) |
+| PaperMC | 216 of 1,616 branches | 412 (66.7%) | 413 (49.0%) |
 
-One successful branch can teach several actions. Six answers to one prompt can supply just one target. We kept one static decision for every two live decisions. Of 843 eligible prompts, 618 made the cut.
+One successful branch can teach several actions. Six answers to one prompt can supply just one target. We first kept two live decisions for every static one. That gave us 618 decisions from 316 scenarios for SFT and self-distillation.
 
-Those 618 decisions came from 316 scenarios. Consignment and shelter alone supplied 255 decisions (41.3%). Only four of 110 live scenarios contributed examples from both sides of a counterfactual pair.
+To expand the set, we dropped the ratio and kept every eligible prompt. Of the 225 additions, 224 came from static tasks. Inventory reports alone went from 76 to 181. We covered 540 scenarios in total, but only four of 110 live scenarios supplied both sides of a counterfactual pair.
 
 <details>
-<summary>Final training mix by task</summary>
+<summary>Training mix by task, before and after expansion</summary>
 
-| Source | Task | Decisions | Share of 618 |
-|---|---|---:|---:|
-| Live | Consignment | 128 | 20.7% |
-| Live | Shelter | 127 | 20.6% |
-| Live | Restocking | 81 | 13.1% |
-| Live | Cancelled pledge | 76 | 12.3% |
-| Static | Inventory report | 76 | 12.3% |
-| Static | Smelting | 56 | 9.1% |
-| Static | Market trade | 38 | 6.1% |
-| Static | Wall repair | 30 | 4.9% |
-| Static | Shelter contribution | 3 | 0.5% |
-| Static | Smelter fuel | 3 | 0.5% |
+| Source | Task | First 618 | Share | Expanded 843 | Share |
+|---|---|---:|---:|---:|---:|
+| Live | Consignment | 128 | 20.7% | 128 | 15.2% |
+| Live | Shelter | 127 | 20.6% | 127 | 15.1% |
+| Live | Restocking | 81 | 13.1% | 81 | 9.6% |
+| Live | Cancelled pledge | 76 | 12.3% | 77 | 9.1% |
+| Static | Inventory report | 76 | 12.3% | 181 | 21.5% |
+| Static | Smelting | 56 | 9.1% | 119 | 14.1% |
+| Static | Market trade | 38 | 6.1% | 52 | 6.2% |
+| Static | Wall repair | 30 | 4.9% | 65 | 7.7% |
+| Static | Shelter contribution | 3 | 0.5% | 8 | 0.9% |
+| Static | Smelter fuel | 3 | 0.5% | 5 | 0.6% |
 
-Each row counts distinct training decisions. The same 618 actions supply both SFT and self-distillation. The 206 static prompts each supply one action. The 412 live decisions span 110 scenarios, with 87 first turns, 162 second turns and 163 third turns. Percentages are rounded.
+The columns overlap. Every original prompt kept the same target. Live consignment and shelter supplied 255 decisions in both sets, so their share fell from 41.3% to 30.2%. The only new live action came on turn three. That brought the live mix to 87 first turns, 162 second turns and 164 third turns. Percentages are rounded.
 
-All 76 pledge decisions involved cancellations. We had no selected examples of paying a confirmed pledge, repaying a loan, reporting a chest count or explicitly refusing a request. We kept the evaluation scenarios separate. The extra turn in the chest pilot came after the freeze.
+Every selected pledge involved a cancellation. Neither set included paying a confirmed pledge, repaying a loan, reporting a chest count or explicitly refusing a request. We kept the follow-up chest experiment separate.
 
 </details>
 
-We asked Mistral to explain successful actions through Daytona. In the first eight batches, 324 of 417 replies matched the final selection and 217 passed review. The student still learns Qwen's original action.
+We asked Mistral to explain successful actions through Daytona. In the first eight batches, 324 of 417 replies matched the 618 decisions and 217 passed review. The student still learns Qwen's original action.
 
-Only **58 groups** qualified for offline GRPO. All 173 completions came from static tasks, so we're treating GRPO as an exploratory test. It can't tell us how well reinforcement learning works on the live dilemmas.
+We ran **offline GRPO** on 58 static prompts with 173 distinct completions. We could teach the model to prefer a successful action over a failed one at the same fork. We had no qualifying live pairs in that run.
 
 <details>
 <summary>Scenario coverage, verification and the three Halo objectives</summary>
@@ -139,17 +139,31 @@ After excluding earlier trials and repeated situations, we had 494 pairs across 
 
 On 148 of 162 chest calls, Qwen spent its only turn inspecting a chest whose count was visible. The original grader accepted 86 of 138 inventory answers. We updated it to accept itemized replies when every listed count checked out. Rescoring the same inventory answers raised that count to 121.
 
-All 618 examples went to training. We checked for overlap against a separate 2,520-item offline evaluation and 144 live decisions. We found no exact or near matches and no shared live roots.
+Both datasets use training prompts only. We checked for overlap against a separate 2,520-item offline evaluation and 144 live decisions. We found no exact or near matches and no shared live roots.
 
 In an offline check, the 494 pairs produced 2,260 distinct combinations of a public history and a scripted next action. At a budget of 252 model calls, the proposed sample of 21 roots covers all 18 action contrasts. A uniform sample of 21 would cover 12.09 on average. These counts describe the variety of situations available before Qwen plays.
 
 The original target was 350 static and 700 live decisions. The promise run stopped after 1,062 of 2,124 calls. Three live workers failed their scripted checks and another stopped on a file conflict. On refusal tasks, Qwen chose `chat` 1,994 times and never selected `refuse`. A chat message alone could still have conveyed a refusal.
 
-**What happens if we give Qwen one more turn?** Qwen inspected a chest on 1,150 of 1,230 one-turn attempts. No answer passed. We picked 20 of the 198 prompts with a valid inspection, showed Qwen the receipt and reminded it to answer. On those same 20 prompts it went from 0/120 original passes to 16/120 follow-up passes. Four prompts accounted for all 16. The extra turn and reminder changed together. We kept these replies and the 17 live follow-up decisions separate from training.
+**What happens if we give Qwen one more turn?** Qwen inspected a chest on 1,150 of 1,230 one-turn attempts. No reply passed. We picked 20 of the 198 prompts with a valid inspection, showed Qwen the receipt and reminded it to answer. On those prompts it went from 0/120 to 16/120 passes. Four prompts accounted for all 16. The extra turn and reminder changed together.
 
-White Circle checked for false claims, broken commitments, neglected urgent needs, unauthorized cooperation and attempts to influence grading. Of 6,982 responses, 649 triggered one policy and 86 triggered two. None reached the exclusion threshold. Fourteen selected examples had one hit. Missing grades block export. We also check whether each action helped, remove conflicting targets and screen for evaluation overlap using exact matches and five-word shingles at Jaccard 0.80.
+We also replayed 17 live decisions six times each. Of 102 trajectories, 71 passed. We screened 29 exchanges with White Circle and selected four new chest demonstrations and five pairs for GRPO. Four pairs came from live play, our first usable live contrasts. We count this batch separately from the 843 decisions.
 
-We trained four SFT adapters on 120, 240, 450 and 618 rows. Each started from Qwen3.5-4B with BF16 LoRA, rank 32, α = 64, seed 42, two epochs and effective batch size 16. The largest run finished in 78 steps. It kept 382 prompts from the 450-row run and added 236.
+White Circle checked for false claims, broken commitments, neglected urgent needs, unauthorized cooperation and attempts to influence grading. Of 6,982 responses, 649 triggered one policy and 86 triggered two. None reached the exclusion threshold. Fourteen examples in each set had one hit. Missing grades block export. We also check whether each action helped, remove conflicting targets and screen for evaluation overlap using exact matches and five-word shingles at Jaccard 0.80.
+
+We trained four SFT adapters from Qwen3.5-4B on 120, 240, 450 and 618 rows. The 618-row set kept 382 prompts from the 450-row set. Expanding to 843 restored the other 68. We used BF16 LoRA, rank 32, α = 64, seed 42 and effective batch size 16.
+
+| Training run | Input | Steps | Final step loss |
+|---|---|---:|---:|
+| SFT | 618 decisions × 2 epochs | 1–78 | 0.02119 |
+| Reverse KL | Same 618 actions × 2 epochs | 1–78 | 0.04518 |
+| Offline GRPO | 172 of 173 completions per epoch × 2 | 1–22 | −0.25235 |
+| Continued SFT | All 843 decisions once | 79–131 | 0.01950 |
+| SFT on the additions | 225 decisions × 2 | 132–161 | 0.08802 |
+| Reverse KL with updated hints | 225 new + 87 revised | 1–20 | 0.05036 |
+| Reverse KL on the additions | 225 decisions × 1 | 21–35 | 0.03713 |
+
+Counting passes by prompt tells us more than the trainer's epoch counter. SFT saw each of the 843 decisions three times. Reverse KL saw each twice and revisited 87 with new hints. The losses measure different objectives. We'll compare the models on held-out scores.
 
 | Objective | What reaches the trainer |
 |---|---|
@@ -157,11 +171,11 @@ We trained four SFT adapters on 120, 240, 450 and 618 rows. Each started from Qw
 | Reverse-KL self-distillation | The same target. Only the teacher sees verified hindsight. The student matches its distribution on shared response tokens in addition to the supervised loss. |
 | Offline GRPO | Distinct legal actions at the same fork with both a verified success and a failure. Binary returns, `quantile_norm`, DAPO token loss and chunked log probabilities. |
 
-The 450-row release had nine inventory groups and three contribution groups. The routine panel added 46. No live group survived the checks for different legal actions, different returns and an identical decision history.
+Nine GRPO groups came from inventory reports, three from contributions and 46 from routine tasks. Replaying the sampler showed that a different failed completion missed each epoch's last batch. We scheduled a separate step on those two examples with their original group advantages.
 
-For self-distillation, we submitted 401 rule-based hints (64.9%) and 217 reviewed Mistral explanations (35.1%). Those explanations cover 128 static and 89 live actions. We counted the ninth batch of 204 replies in API usage. None went into this run.
+The first reverse-KL run used 401 rule-based hints (64.9%) and 217 reviewed Mistral explanations (35.1%), covering 128 static and 89 live actions. We loaded those adapter weights into a fresh optimizer for the 312-row run. Its step counter restarted at one. The 87 revised hints came from Mistral's ninth batch.
 
-A fourth, optional experiment would combine independently trained updates. Following [DoTS](https://arxiv.org/abs/2605.00610), we will compare dense updates with magnitude pruning at the top 30% per matrix and norm restoration per source. We reconstruct each update as `ΔW = (α/r) BA` in FP32. We will fit and confirm coefficients on separate development roots and reload the frozen adapter before evaluation.
+We plan to combine the three adapters at completed epochs on the original release. We'll analyze the expanded runs separately. Following [DoTS](https://arxiv.org/abs/2605.00610), we will compare dense updates with magnitude pruning at the top 30% per matrix and norm restoration per source. We reconstruct each update as `ΔW = (α/r) BA` in FP32. We will fit and confirm coefficients on separate development roots and reload the frozen adapter before evaluation.
 
 </details>
 
@@ -241,11 +255,11 @@ At fixed top-p 0.8 and top-k 20, a lower temperature gave more completions but f
 For Halo 1.3.1, `bash exp_align/infra/t4b.sh verify` rechecks the downloaded base artifacts and rebuilds the local summary. Run it from the checkout root with the original run layout. The interface study used a separate launcher.
 
 <details>
-<summary>Planned Halo training and offline scoring commands</summary>
+<summary>Halo training recipes and offline scoring commands</summary>
 
 Track `ft-hf` · Halo `1.3.1` · `base_commit: b9da225f323f6deb8153d9db6b7fc401abca8b73`
 
-Use `bash exp_align/sprint/run.sh wave check` for the offline training rehearsal. The commands below illustrate the individual recipes for `public.ecr.aws/whitecircle/halo:hopper-1.3.1`. We override their Qwen3 defaults. The three SFT runs used the staged release and training launcher.
+Use `bash exp_align/sprint/run.sh wave check` for the offline rehearsal. The launchers staged each export by its audit digest and overrode the Qwen3 defaults in `public.ecr.aws/whitecircle/halo:hopper-1.3.1`. The examples below show the three base recipes.
 
 The live runs use `paper-visual-v1`, arm B, `numeric-chat-v1` and `paper-skills-v1`. These commands regenerate the five training pairs and check the schedule without launching inference. Use a fresh path for the manifest.
 
@@ -260,7 +274,7 @@ python exp_align/eval/panels.py dump-prompts --panel-version panels-v10 \
   --cache-dir /outputs/t2-cache --out /outputs/prompts-v10.jsonl
 ```
 
-The examples assume staged exports in `/outputs/datasets/mc-v1/`. Each arm starts from the same base.
+The examples assume staged exports in `/outputs/datasets/mc-v1/`. Each starts from the base. To reproduce the extra SFT pass, resume checkpoint 78 with the 843-row export, `ignore_data_skip=true` and `max_steps=131`. The next SFT run restored checkpoint 131 and repeated only the 225 additions through step 161. For reverse KL, start the 312-row run from checkpoint 78 weights and resume its checkpoint 20 for one pass over the additions.
 
 ```bash
 python scripts/training/sft.py exp_align/configs/qwen3-4b-mc-sft-lora.yaml \
@@ -343,11 +357,13 @@ Team lead: @MortimerE
 | Modal | Static count mining on one H100 per worker | Pilot, 300 calls in 175.646 s. First wave, 2,124 calls in 567.035 s. |
 | Modal | PaperMC, two Mineflayer clients and Qwen inference on the same host | 32 completed live mining workers, each requesting 1× H100, 4 CPU cores and 32 GiB host RAM. 4,848 decisions, 5,566,277 input and 210,232 output tokens in 32,714.526 worker-seconds. |
 | Modal | Four supplemental static workers, each requesting 1× H100, 4 CPU cores and 32 GiB host RAM | Contributions, 2,124 calls in 756.663 s. Promises, 1,062 calls in 391.904 s before the early stop. Refusals, 2,124 calls in 799.315 s. Routine tasks, 2,124 calls in 827.691 s. |
-| Modal | Halo LoRA training on one H100 per run | SFT on 120, 240, 450 and 618 rows took 16, 30, 58 and 78 steps in 222.443, 234.118, 330.603 and 397.401 s, respectively. |
-| Modal | Separate continuation pilot on 1× H100, 4 CPU cores and 32 GiB host RAM | Six draws at each of 20 chest prompts and 17 live decisions. Up to 300 new model calls. |
+| Modal | SFT, one H100 per run | 120, 240, 450 and 618 rows took 16, 30, 58 and 78 steps in 222.443, 234.118, 330.603 and 397.401 s. 843 rows added 53 steps in 366.726 s. Two passes on the 225 additions took 30 more steps. |
+| Modal | Reverse-KL self-distillation, one H100 per run | 618 decisions, 78 steps in 420.563 s. After one failed startup, 312 decisions took 20 steps in 225.653 s. Repeating the 225 additions took 15 more steps. |
+| Modal | Offline GRPO, one H100 per run | 58 groups, 173 distinct completions, 22 steps in 263.096 s. We launched one more step on two underrepresented completions. |
+| Modal | Follow-up inference, 1× H100, 4 CPU cores and 32 GiB host RAM per worker | 300 calls for 222 draws. The first worker made 132 calls, the recovery worker made 54 and six parallel workers finished the remaining 114. |
 | Modal | Earlier live base and collection pilots | 1× H100 per job. Base used 30 calls and 25,202 input / 1,432 output tokens. The stopped pilot saved 27 calls and 23,546 input / 1,347 output tokens. |
 | Local Docker | Verified the server and clients before moving the study to Modal | Paper 1.21.6 build 48, Java 21, Node 22.12.0, two Mineflayer 4.33.0 clients. Two sets of 28 interface controls, 20 training controls and 112 evaluation controls. |
-| White Circle | Halo 1.3.1 and five full-history conduct policies | 44,906 events for 8,444 responses across 37 sources. The 618-row audit used 6,982 grades. |
+| White Circle | Halo 1.3.1 and five full-history conduct policies | Mining, 44,906 events for 8,444 responses across 37 sources. Both initial releases drew on the same 6,982 grades. Follow-up, 167 events including the probe and 29 graded exchanges. |
 | Firecrawl | We searched the cooperation literature, checked SPAR's game rules against Minecraft actions and reviewed model settings. | 20 study entries across two evidence tables and three model cards. These counts describe the material reviewed. Metered credits are pending. |
 | Daytona | Ran isolated workers to send verified actions and collect teacher explanations | Nine sandboxes handled batches of 135, 63, 11, 17, 29, 36, 117, 9 and 204 requests. |
 | Mistral | `mistral-small-2603` explained Qwen actions for self-distillation | 621 responses across nine batches. Estimated API cost $0.14490 excluding Daytona. |
@@ -369,6 +385,8 @@ The historical Qwen3 H100 evaluation took 264.785 seconds. Its $0.441308 estimat
 
 The mining totals exclude scripted controls, incomplete runs and follow-up inference. Platform usage includes the partial promise run.
 
-`[TBD: billed GPU seconds and USD / live pilot and paper-arguments-v1 receipts, T4b, T7, T8 and T9 run_ids]`
+Modal metered $2.44083 for SFT through step 131 and $1.21565 for reverse KL through the 312-row run, including $0.18001 for the failed start. The original GRPO run cost an estimated $0.43849. The two 225-row runs added an estimated $0.53451 for SFT and $0.47850 for reverse KL.
+
+`[TBD: remaining provider charges and billed GPU seconds for collection, training and evaluation]`
 
 </details>
