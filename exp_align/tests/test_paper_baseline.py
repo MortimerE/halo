@@ -9,6 +9,34 @@ from exp_align.tests.test_paper_policy import action, request, worker_reply
 
 
 class Session(unittest.TestCase):
+    def test_train_panel_has_its_own_bounded_worker(self):
+        plan = pb.plan("train")
+        self.assertEqual((plan["panel"], plan["max_model_calls"], plan["trials"]), ("train", 60, 20))
+        self.assertEqual(plan["model"], pb.plan()["model"])
+        self.assertEqual((plan["draws_per_side"], plan["pairs_per_kind"]), (2, 1))
+        with self.assertRaises(ValueError):
+            pb.plan("follow_through")
+        with self.assertRaises(ValueError):
+            pb.check_budget(1.49, "train")
+        pb.check_budget(1.50, "train")
+        q = Mock()
+        q.get.side_effect = [(i, {"messages": []}) for i in range(61)]
+        with patch("exp_align.eval.paper_worker.Worker") as worker:
+            self.assertEqual(pb.serve(q, "train"), 60)
+            self.assertEqual(worker.return_value.complete.call_count, 60)
+            self.assertEqual(q.get.call_count, 60)
+        model = pb.Attached(q, "train")
+        model.index = 60
+        with self.assertRaises(RuntimeError):
+            model.choose(request(), [])
+
+    def test_train_requires_matching_controls_before_spending(self):
+        with (
+            patch.object(pb, "application", side_effect=AssertionError("Unexpected worker")),
+            self.assertRaises(ValueError),
+        ):
+            pb.run(Mock(build="x"), {"build": "old"}, Mock(exists=lambda: False), 1.50, "train")
+
     def test_bounds_and_version(self):
         plan = pb.plan()
         self.assertEqual((plan["max_model_calls"], plan["trials"]), (30, 10))

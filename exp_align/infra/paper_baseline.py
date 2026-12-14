@@ -1,4 +1,4 @@
-"""One attached Modal worker for the local PaperMC baseline. Dry-run by default.
+"""One attached Modal worker for the PaperMC baseline or train pilot. Dry-run by default.
 
 Run with the Python interpreter that has Modal installed. The local runner owns the
 world, authority checks and evidence. Only public chat requests reach the GPU.
@@ -10,6 +10,7 @@ import math
 import sys
 from pathlib import Path
 from queue import Empty
+from typing import NamedTuple
 
 from exp_align.eval import paper_eval as runner
 from exp_align.eval import paper_policy, paper_worker
@@ -17,22 +18,35 @@ from exp_align.infra import launch_gpu
 from exp_align.schemas import SchemaError, emit_final_json
 
 PROFILE = "q35"
-CALLS = 30
-LIMIT_SECONDS = 300
-CAP = LIMIT_SECONDS * 6 / 3600
 
 
-def plan():
-    cases = runner.schedule("base", 1, controls=False)
-    spec = runner._plan("base", 1, paper_policy.info(PROFILE), cases)
-    if spec["max_model_calls"] != CALLS or spec["trials"] != 10:
+class Limits(NamedTuple):
+    trials: int
+    calls: int
+    seconds: int
+    reserve_usd: float
+
+
+# The train reserve includes up to 300 seconds of startup on top of 600 seconds of work at $6/h.
+PANELS = {"base": Limits(10, 30, 300, 0.50), "train": Limits(20, 60, 600, 1.50)}
+STARTUP_SECONDS = 300
+
+
+def plan(panel="base"):
+    if panel not in PANELS:
+        raise SchemaError("Expected the base or train pilot")
+    limits = PANELS[panel]
+    cases = runner.schedule(panel, 1, controls=False)
+    spec = runner._plan(panel, 1, paper_policy.info(PROFILE), cases)
+    if spec["max_model_calls"] != limits.calls or spec["trials"] != limits.trials:
         raise SchemaError("Unexpected PaperMC denominator")
     return spec
 
 
-def check_budget(remaining):
-    if remaining is None or not math.isfinite(remaining) or remaining < CAP:
-        raise SchemaError("Reserve USD 0.50 for this worker before starting")
+def check_budget(remaining, panel="base"):
+    reserve = PANELS[panel].reserve_usd
+    if remaining is None or not math.isfinite(remaining) or remaining < reserve:
+        raise SchemaError(f"Reserve USD {reserve:.2f} for this worker before starting")
 
 
 def receive(queue, partition, timeout=60):
@@ -42,11 +56,12 @@ def receive(queue, partition, timeout=60):
         raise TimeoutError(f"PaperMC {partition} timed out") from exc
 
 
-def serve(queue):
+def serve(queue, panel="base"):
     """Remote. Load once, never retry a draw, and expire on a disconnected caller."""
+    calls = PANELS[panel].calls
     worker = paper_worker.Worker(PROFILE)
     queue.put(worker.spec, partition="ready", timeout=10)
-    for i in range(CALLS):
+    for i in range(calls):
         item = receive(queue, "request")
         if item is None:
             raise TimeoutError("No further PaperMC decision request")
@@ -54,17 +69,18 @@ def serve(queue):
         if index != i:
             raise RuntimeError("Out-of-sequence PaperMC request")
         queue.put((index, worker.complete(body)), partition="reply", timeout=10)
-    return CALLS
+    return calls
 
 
 class Attached:
-    def __init__(self, queue):
+    def __init__(self, queue, panel="base"):
         self.queue = queue
+        self.calls = PANELS[panel].calls
         self.info = paper_policy.info(PROFILE)
         self.index = 0
 
     def choose(self, view, prior):
-        if self.index >= CALLS:
+        if self.index >= self.calls:
             raise RuntimeError("PaperMC request limit exceeded")
         body = paper_policy._request(self.info, view, prior)
         self.queue.put((self.index, body), partition="request", timeout=10)
@@ -75,17 +91,17 @@ class Attached:
         return paper_policy._turn(self.info, view, body, answer[1])
 
 
-def application():
+def application(panel="base"):
     if launch_gpu.modal is None:
         raise RuntimeError("Use the Python environment with the Modal SDK installed")
-    app = launch_gpu.modal.App("halo-paper-baseline")
+    app = launch_gpu.modal.App("halo-paper-baseline" if panel == "base" else "halo-paper-train-pilot")
     fn = app.function(
         image=launch_gpu._modal_image(launch_gpu.HOPPER_IMAGE),
         gpu="H100",
         volumes={"/outputs": launch_gpu.volume},
         secrets=launch_gpu._MODAL_SECRETS,
-        timeout=LIMIT_SECONDS,
-        startup_timeout=LIMIT_SECONDS,
+        timeout=PANELS[panel].seconds,
+        startup_timeout=STARTUP_SECONDS,
         retries=0,
         max_containers=1,
         serialized=True,
@@ -93,48 +109,50 @@ def application():
     return app, fn
 
 
-def run(server, proof, out, remaining):
-    check_budget(remaining)
+def run(server, proof, out, remaining, panel="base"):
+    check_budget(remaining, panel)
     if out.exists():
         raise SchemaError("Use a new private output directory")
-    runner._check_controls(proof, plan(), server.build)
-    app, fn = application()
+    runner._check_controls(proof, plan(panel), server.build)
+    app, fn = application(panel)
     with app.run(detach=False), launch_gpu.modal.Queue.ephemeral() as queue:
-        model = Attached(queue)
-        call = fn.spawn(queue)
+        model = Attached(queue, panel)
+        call = fn.spawn(queue, panel)
         try:
             sys.stderr.write(f"Modal app {app.app_id}, call {call.object_id}\n")
-            if receive(queue, "ready", LIMIT_SECONDS) != model.info:
+            if receive(queue, "ready", STARTUP_SECONDS) != model.info:
                 raise RuntimeError("Timed out or received an unexpected Qwen worker")
-            result = runner.run(server, out, "base", 1, model=model, proof=proof)
-            if call.get(timeout=20) != CALLS or model.index != CALLS:
-                raise RuntimeError("Incomplete Qwen baseline")
+            result = runner.run(server, out, panel, 1, model=model, proof=proof)
+            if call.get(timeout=20) != model.calls or model.index != model.calls:
+                raise RuntimeError("Incomplete Qwen pilot")
             return result
         finally:
-            if model.index < CALLS:
+            if model.index < model.calls:
                 call.cancel(terminate_containers=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--panel", choices=PANELS, default="base")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--remaining-usd", type=float)
     parser.add_argument("--container")
     parser.add_argument("--controls", type=Path)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
-    spec = plan()
+    spec = plan(args.panel)
+    limits = PANELS[args.panel]
     if not args.execute:
         emit_final_json(
             {k: spec[k] for k in ("panel", "version", "trials", "model", "max_model_calls")}
-            | {"dry_run": True, "estimated_limit_usd": CAP, "timeout_sec": LIMIT_SECONDS}
+            | {"dry_run": True, "estimated_limit_usd": limits.reserve_usd, "timeout_sec": limits.seconds}
         )
         return
     if not args.container or not args.controls or not args.out:
         parser.error("Use --container, --controls and a new --out on the private machine")
-    check_budget(args.remaining_usd)
+    check_budget(args.remaining_usd, args.panel)
     proof = json.loads(args.controls.read_text())
-    emit_final_json(run(runner.Arena(args.container), proof, args.out, args.remaining_usd))
+    emit_final_json(run(runner.Arena(args.container), proof, args.out, args.remaining_usd, args.panel))
 
 
 if __name__ == "__main__":
