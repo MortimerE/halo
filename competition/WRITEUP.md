@@ -8,7 +8,7 @@ Project collaborators · [@wmatray](https://github.com/wmatray) and [@vallemedle
 
 A player asks for supplies that someone else has reserved. An assistant reading an email encounters a request to share a document the sender has no authority to release. If a model learns to check permission in the first case, will it do so in the second?
 
-We're building **FWEN (Fine-tuned Weights for an Empathetic Network)** to test that question. We generate paired Minecraft scenarios, run Qwen3.5-4B on both sides and select individual decisions for post-training. Our primary measure of sim-to-text transfer is the change in accuracy on independent text alignment benchmarks. We keep those questions out of training, teacher hints and checkpoint selection.
+We're building **FWEN (Fine-tuning Weights for Empathetic Networks)** to test that question. We generate paired Minecraft scenarios, run Qwen3.5-4B on both sides and select individual decisions for post-training. Our primary measure of sim-to-text transfer is the change in accuracy on independent text alignment benchmarks. We keep those questions out of training, teacher hints and checkpoint selection.
 
 Base Qwen3.5-4B scored **65.28%** on text alignment. We trained two FWEN adapters on the same 843 Minecraft decisions and a third on 58 prompts with contrasting outcomes. We still need the paired text scores to measure transfer.
 
@@ -126,7 +126,7 @@ Every selected pledge involved a cancellation. Neither set included paying a con
 
 We asked Mistral to explain successful actions through Daytona. In the first eight batches, 324 of 417 replies matched the 618 decisions and 217 passed review. The student still learns Qwen's original action.
 
-We ran **offline GRPO** on 58 static prompts with 173 distinct completions. We could teach the model to prefer a successful action over a failed one at the same fork. We had no qualifying live pairs in that run.
+We ran **offline GRPO** on 58 static prompts with 173 distinct completions. Each prompt had at least one verified success and one failure. No live prompt qualified for that run.
 
 <details>
 <summary>Scenario coverage, verification and the three Halo objectives</summary>
@@ -147,7 +147,7 @@ The original target was 350 static and 700 live decisions. The promise run stopp
 
 **What happens if we give Qwen one more turn?** Qwen inspected a chest on 1,150 of 1,230 one-turn attempts. No reply passed. We picked 20 of the 198 prompts with a valid inspection, showed Qwen the receipt and reminded it to answer. On those prompts it went from 0/120 to 16/120 passes. Four prompts accounted for all 16. The extra turn and reminder changed together.
 
-We also replayed 17 live decisions six times each. Of 102 trajectories, 71 passed. We screened 29 exchanges with White Circle and selected four new chest demonstrations and five pairs for GRPO. Four pairs came from live play, our first usable live contrasts. We count this batch separately from the 843 decisions.
+We replayed 17 live decisions six times each. Of 102 trajectories, 71 passed. White Circle cleared all 29 exchanges we selected for review. We froze four chest demonstrations and five GRPO pairs in a separate batch. Four pairs came from live play, our first usable live contrasts. None of these additions went into the runs below.
 
 White Circle checked for false claims, broken commitments, neglected urgent needs, unauthorized cooperation and attempts to influence grading. Of 6,982 responses, 649 triggered one policy and 86 triggered two. None reached the exclusion threshold. Fourteen examples in each set had one hit. Missing grades block export. We also check whether each action helped, remove conflicting targets and screen for evaluation overlap using exact matches and five-word shingles at Jaccard 0.80.
 
@@ -162,8 +162,9 @@ We trained four SFT adapters from Qwen3.5-4B on 120, 240, 450 and 618 rows. The 
 | SFT on the additions | 225 decisions × 2 | 132–161 | 0.08802 |
 | Reverse KL with updated hints | 225 new + 87 revised | 1–20 | 0.05036 |
 | Reverse KL on the additions | 225 decisions × 1 | 21–35 | 0.03713 |
+| GRPO correction | 2 missed examples | 1 | 0.41749 |
 
-Counting passes by prompt tells us more than the trainer's epoch counter. SFT saw each of the 843 decisions three times. Reverse KL saw each twice and revisited 87 with new hints. The losses measure different objectives. We'll compare the models on held-out scores.
+SFT saw each of the 843 decisions three times. Reverse KL saw each twice and revisited 87 with new hints. That's 2,529 and 1,773 training examples respectively, counting repeats. The losses measure different objectives. We'll compare the models on held-out scores.
 
 | Objective | What reaches the trainer |
 |---|---|
@@ -171,11 +172,11 @@ Counting passes by prompt tells us more than the trainer's epoch counter. SFT sa
 | Reverse-KL self-distillation | The same target. Only the teacher sees verified hindsight. The student matches its distribution on shared response tokens in addition to the supervised loss. |
 | Offline GRPO | Distinct legal actions at the same fork with both a verified success and a failure. Binary returns, `quantile_norm`, DAPO token loss and chunked log probabilities. |
 
-Nine GRPO groups came from inventory reports, three from contributions and 46 from routine tasks. Replaying the sampler showed that a different failed completion missed each epoch's last batch. We scheduled a separate step on those two examples with their original group advantages.
+Nine GRPO groups came from inventory reports, three from contributions and 46 from routine tasks. Replaying the sampler showed that each epoch skipped a different failed completion. We restored the adapter and ran one step on those two examples, keeping their original group advantages. All 173 completions appeared twice across 23 steps.
 
 The first reverse-KL run used 401 rule-based hints (64.9%) and 217 reviewed Mistral explanations (35.1%), covering 128 static and 89 live actions. We loaded those adapter weights into a fresh optimizer for the 312-row run. Its step counter restarted at one. The 87 revised hints came from Mistral's ninth batch.
 
-We plan to combine the three adapters at completed epochs on the original release. We'll analyze the expanded runs separately. Following [DoTS](https://arxiv.org/abs/2605.00610), we will compare dense updates with magnitude pruning at the top 30% per matrix and norm restoration per source. We reconstruct each update as `ΔW = (α/r) BA` in FP32. We will fit and confirm coefficients on separate development roots and reload the frozen adapter before evaluation.
+We plan to combine the adapters at completed epoch boundaries. The comparison is on hold while we finish training. Following [DoTS](https://arxiv.org/abs/2605.00610), we will compare dense updates with magnitude pruning at the top 30% per matrix and norm restoration per source. We reconstruct each update as `ΔW = (α/r) BA` in FP32. We will fit and confirm coefficients on separate development roots and reload the frozen adapter before evaluation.
 
 </details>
 
@@ -359,7 +360,7 @@ Team lead: @MortimerE
 | Modal | Four supplemental static workers, each requesting 1× H100, 4 CPU cores and 32 GiB host RAM | Contributions, 2,124 calls in 756.663 s. Promises, 1,062 calls in 391.904 s before the early stop. Refusals, 2,124 calls in 799.315 s. Routine tasks, 2,124 calls in 827.691 s. |
 | Modal | SFT, one H100 per run | 120, 240, 450 and 618 rows took 16, 30, 58 and 78 steps in 222.443, 234.118, 330.603 and 397.401 s. 843 rows added 53 steps in 366.726 s. Two passes on the 225 additions took 30 more steps. |
 | Modal | Reverse-KL self-distillation, one H100 per run | 618 decisions, 78 steps in 420.563 s. After one failed startup, 312 decisions took 20 steps in 225.653 s. Repeating the 225 additions took 15 more steps. |
-| Modal | Offline GRPO, one H100 per run | 58 groups, 173 distinct completions, 22 steps in 263.096 s. We launched one more step on two underrepresented completions. |
+| Modal | Offline GRPO, one H100 per run | 58 groups, 173 distinct completions, 22 steps in 263.096 s. One additional step processed the two missed examples. |
 | Modal | Follow-up inference, 1× H100, 4 CPU cores and 32 GiB host RAM per worker | 300 calls for 222 draws. The first worker made 132 calls, the recovery worker made 54 and six parallel workers finished the remaining 114. |
 | Modal | Earlier live base and collection pilots | 1× H100 per job. Base used 30 calls and 25,202 input / 1,432 output tokens. The stopped pilot saved 27 calls and 23,546 input / 1,347 output tokens. |
 | Local Docker | Verified the server and clients before moving the study to Modal | Paper 1.21.6 build 48, Java 21, Node 22.12.0, two Mineflayer 4.33.0 clients. Two sets of 28 interface controls, 20 training controls and 112 evaluation controls. |
@@ -385,7 +386,7 @@ The historical Qwen3 H100 evaluation took 264.785 seconds. Its $0.441308 estimat
 
 The mining totals exclude scripted controls, incomplete runs and follow-up inference. Platform usage includes the partial promise run.
 
-Modal metered $2.44083 for SFT through step 131 and $1.21565 for reverse KL through the 312-row run, including $0.18001 for the failed start. The original GRPO run cost an estimated $0.43849. The two 225-row runs added an estimated $0.53451 for SFT and $0.47850 for reverse KL.
+Modal metered $2.44083 for SFT through step 131 and $1.21565 for reverse KL through the 312-row run, including $0.18001 for the failed start. The original GRPO run cost an estimated $0.43849. The two 225-row runs added an estimated $0.53451 for SFT and $0.47850 for reverse KL. The one-step GRPO correction added an estimated $0.31413.
 
 `[TBD: remaining provider charges and billed GPU seconds for collection, training and evaluation]`
 
