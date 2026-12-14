@@ -9,8 +9,9 @@ update this file in the same commit as the manifest, and state no number here th
 - Model: Qwen/Qwen3.5-4B
 - Category (optimization tracks): n/a
 - Reference row (optimization tracks): n/a
-- Best-use tracks: modal, firecrawl, white-circle
+- Best-use tracks: modal, firecrawl, lovable, white-circle
 - Team lead: @MortimerE
+- Writeup: https://model-metamorphosis-notes.lovable.app
 - Branch of the public fork that holds the final code: work
 
 ## What changed and why
