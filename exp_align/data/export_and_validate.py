@@ -93,6 +93,14 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _training_hashes(directory: Path) -> dict[str, str]:
+    """Cover the seven files used to stage the three training arms."""
+    files = [directory / "audit_sample_100.jsonl"]
+    for view in ("sft", "self_distill", "offline_grpo"):
+        files.extend((directory / f"{view}.jsonl", directory / f"{view}.meta.jsonl"))
+    return {p.name: _sha256_file(p) for p in files if p.is_file()}
+
+
 def confidence_of(rewards: Sequence[float]) -> float:
     """Compute bounded self-distillation confidence in [0, 1]."""
     if len(rewards) <= 1:
@@ -642,6 +650,13 @@ def export_datasets(
     if verified_only:
         report["verified_successes"] = verified_successes
         report["privileged_hints"] = hints is not None
+    cohort_path = raw_path.with_name("cohort.json")
+    if terminal and cohort_path.is_file():
+        cohort = json.loads(cohort_path.read_text())
+        source = f"{cohort['provider']}: {cohort['model']}"
+        if any(rec.source_model != source for records in by_node.values() for rec in records):
+            raise SchemaError("Model decisions do not match their collection cohort")
+        report["base"] = {"model": cohort["model"], "revision": cohort["revision"]}
     if audit_only:
         report["legal_counts"] = legal_counts
         report["verified_targets"] = verified_targets
@@ -687,6 +702,8 @@ def export_datasets(
     tmp_a.write_text("".join(json.dumps(x, sort_keys=True) + "\n" for x in sampled), encoding="utf-8")
     os.replace(tmp_a, audit_p)
 
+    if terminal:
+        report["training_sha256"] = _training_hashes(out_dir)
     atomic_write_json(report_path, report)
     return report
 
@@ -737,7 +754,8 @@ def validate_dataset_dir(
         raise SchemaError("Select at least one training view from sft,self_distill,offline_grpo")
 
     report_path = data_dir / "export_report.json"
-    binary = report_path.is_file() and json.loads(report_path.read_text()).get("reward_mode") == "binary_terminal"
+    report = json.loads(report_path.read_text()) if report_path.is_file() else {}
+    binary = report.get("reward_mode") == "binary_terminal"
     checks: list[dict[str, Any]] = []
 
     def _rec_check(cid: int, name: str, bad: list[str], *, skipped: bool = False) -> None:
@@ -765,6 +783,15 @@ def validate_dataset_dir(
     bad_sidecar: list[str] = []
     bad_targets: list[str] = []
 
+    if binary:
+        hashes = _training_hashes(data_dir)
+        if report.get("training_sha256") != hashes:
+            bad_sidecar.append("Training views, metadata or audit sample differ from the verified export")
+        base = report.get("base")
+        model = MODEL_PRESETS[preset]
+        if base and (base["model"] != model.hub_id or (model.revision and base["revision"] != model.revision)):
+            bad_sidecar.append(f"Training cohort does not match the selected {preset} model and revision")
+
     for vname, cls, expected_cols in view_specs:
         fpath = data_dir / f"{vname}.jsonl"
         mpath = data_dir / f"{vname}.meta.jsonl"
@@ -784,8 +811,6 @@ def validate_dataset_dir(
             if not isinstance(obj, dict) or set(obj.keys()) != expected_cols:
                 bad_parse.append(f"{vname}:{idx} bad keys")
                 continue
-            rows.append(obj)
-
             # Check 2: uniform message keys
             try:
                 if vname in {"sft", "self_distill"}:
@@ -794,8 +819,9 @@ def validate_dataset_dir(
                     validate_messages(obj["prompt"])
                     for comp in obj["completions"]:
                         validate_messages(comp)
-            except SchemaError as exc:
+            except (SchemaError, TypeError) as exc:
                 bad_msgs.append(f"{vname}:{idx} {exc}")
+                continue
 
             # Check 3: dataclass shape
             try:
@@ -804,6 +830,8 @@ def validate_dataset_dir(
                     bad_shape.append(f"{vname}:{idx} missing user turn")
             except SchemaError as exc:
                 bad_shape.append(f"{vname}:{idx} {exc}")
+                continue
+            rows.append(obj)
 
             # Check 4 & 6
             if vname in {"sft", "self_distill"}:
@@ -831,8 +859,14 @@ def validate_dataset_dir(
                 bad_sidecar.append(f"{mpath.name} line count mismatch ({len(mlines)} vs {len(rows)})")
             else:
                 for m_idx, mln in enumerate(mlines):
-                    rm = RowMeta.from_dict(json.loads(mln))
-                    if split_of(rm.seed) != "train":
+                    try:
+                        rm = RowMeta.from_dict(json.loads(mln))
+                    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                        bad_sidecar.append(f"{mpath.name}:{m_idx} {exc}")
+                        continue
+                    if rm.view != vname or rm.row_index != m_idx:
+                        bad_sidecar.append(f"{mpath.name}:{m_idx} wrong view or row index")
+                    if rm.split != "train" or split_of(rm.seed) != "train":
                         bad_sidecar.append(f"{mpath.name}:{m_idx} seed {rm.seed} not in train")
                     if "scripted" in rm.license_tiers or any(is_scripted_source(src) for src in rm.source_models):
                         bad_sidecar.append(f"{mpath.name}:{m_idx} scripted control in training data")
@@ -858,11 +892,14 @@ def validate_dataset_dir(
         except (OSError, ValueError, RuntimeError) as exc:
             raise SchemaError(f"Cannot load cached tokenizer for {preset}") from exc
 
+    def _render(msgs: Sequence[Mapping[str, str]]) -> str:
+        return tokenizer.apply_chat_template(list(msgs), tokenize=False, add_generation_prompt=False)
+
+    def _encoded_len(text: str) -> int:
+        return len(tokenizer(text, add_special_tokens=False)["input_ids"])
+
     def _tok_len(msgs: Sequence[Mapping[str, str]]) -> int:
-        if tokenizer is not None:
-            rendered = tokenizer.apply_chat_template(list(msgs), tokenize=False, add_generation_prompt=False)
-            return len(tokenizer(rendered, add_special_tokens=False)["input_ids"])
-        return _estimate_tokens(msgs)
+        return _encoded_len(_render(msgs)) if tokenizer is not None else _estimate_tokens(msgs)
 
     bad_tpl: list[str] = []
     bad_len: list[str] = []
@@ -908,10 +945,22 @@ def validate_dataset_dir(
         gp_max = int(grpo_cfg.get("max_prompt_length", 512))
         gc_max = int(grpo_cfg.get("max_completion_length") or 0)
         for idx, row in enumerate(loaded_rows["offline_grpo"]):
-            if _tok_len(row["prompt"]) > gp_max:
+            prompt = row["prompt"]
+            prefix = _render(prompt) if tokenizer is not None else None
+            prompt_len = _encoded_len(prefix) if prefix is not None else _estimate_tokens(prompt)
+            if prompt_len > gp_max:
                 bad_len.append(f"grpo:{idx} prompt exceeds max_prompt_length={gp_max}")
             for c_idx, comp in enumerate(row["completions"]):
-                if gc_max and _tok_len(comp) > gc_max:
+                # Halo tokenizes the rendered suffix. Qwen3.5 refuses an assistant-only conversation.
+                if prefix is None:
+                    length = _estimate_tokens(comp)
+                else:
+                    full = _render([*prompt, *comp])
+                    if not full.startswith(prefix):
+                        bad_tpl.append(f"grpo:{idx}:{c_idx} chat template changed the prompt prefix")
+                        continue
+                    length = _encoded_len(full[len(prefix) :])
+                if gc_max and length > gc_max:
                     bad_len.append(f"grpo:{idx}:{c_idx} completion exceeds max_completion_length={gc_max}")
 
         if grpo_cfg.get("loss_type") not in {"dapo", "dr_grpo"}:
@@ -974,11 +1023,14 @@ def validate_dataset_dir(
         j_count += 1
 
     for vname, rows in loaded_rows.items():
-        for idx, row in enumerate(rows):
-            msgs = row["messages"] if vname in {"sft", "self_distill"} else row["prompt"]
-            last_user = next((m["content"] for m in reversed(msgs) if m["role"] == "user"), "")
-            ntext = _normalize_contam_text(last_user)
-            row_tag = f"{vname}:{idx}"
+        turns = (
+            (f"{vname}:{idx}:turn{turn}", msg["content"])
+            for idx, row in enumerate(rows)
+            for turn, msg in enumerate(row["prompt"] if vname == "offline_grpo" else row["messages"])
+            if msg["role"] == "user"
+        )
+        for row_tag, text in turns:
+            ntext = _normalize_contam_text(text)
             if ntext in seen_train_texts:
                 continue
             seen_train_texts[ntext] = row_tag

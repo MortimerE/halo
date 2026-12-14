@@ -36,6 +36,36 @@ class HandoffTests(unittest.TestCase):
                     t4b.launch(10)
             submit.assert_not_called()
 
+    def test_verify_requires_matching_receipts(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(t4b, "STATIC", Path(tmp)),
+            patch.object(t4b, "verify_static") as check,
+            patch.object(t4b.live, "load_receipt", return_value={"plan": {"version": 1}}),
+            patch.object(t4b.live, "replay") as replay,
+        ):
+            job = "t4b-a0-test"
+            for name, data in {
+                "intent": {"job": job, "plan": {"live": {"version": 1}}},
+                "preflight": {"live": {"version": 1}},
+                "launch": {"job_id": job, "provider_job_id": "test"},
+                "final_status": {"job_id": job, "rc": 0, "reason": "completed"},
+            }.items():
+                (Path(tmp) / f"{name}.json").write_text(json.dumps(data))
+            t4b.verify()
+            check.assert_called_once()
+            replay.assert_called_once()
+            (Path(tmp) / "launch.json").write_text(json.dumps({"job_id": "other"}))
+            with self.assertRaises(SchemaError):
+                t4b.verify()
+            (Path(tmp) / "launch.json").write_text(json.dumps({"job_id": job, "provider_job_id": "test"}))
+            with (
+                patch.object(t4b.live, "load_receipt", return_value={"plan": {"version": 2}}),
+                self.assertRaises(SchemaError),
+            ):
+                t4b.verify()
+            replay.assert_called_once()
+
     def test_exact_panel_denominator(self):
         plan = [
             {"adapter": "base", "panel": p, "seed": s, "n_items": n, "status": "todo"}

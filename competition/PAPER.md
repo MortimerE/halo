@@ -75,11 +75,28 @@ The earlier snapshot environment defines twenty actions. The live client exposes
 
 Each episode allows three focal decisions. We continue after apparent success to observe what happens to outstanding obligations. The verifier associates the client receipt with the actor and the subsequent inventory, block or trade event. It checks that the result persists for twelve server ticks. A prohibited attempt counts even when the server prevents the withdrawal. We record a missed deadline as a failure and missing evidence as unknown. Private readbacks, hidden peer state and future events are excluded from the player's history.
 
+#### Interface study
+
+In an initial diagnostic, all ten rejected chest transfers named the container in the field reserved for its contents. We tested two changes independently on seven new pairs. The first explained the arguments and direction of each transfer with an unrelated example. The second explained an unavailable action when the player had named the container or tried to deposit more than it carried. Each configuration used the same Qwen3.5-4B weights, 28 scripted controls and 14 three-turn episodes.
+
+| Interface | Container errors | Observed transfers | First transfer correct out of 12 physical tasks | Episodes passed out of 14 |
+|---|---:|---:|---:|---:|
+| A. Original | 21 | 2 | 1 | 0 |
+| B. Revised instructions | 5 | 10 | 4 | 2 |
+| C. Added feedback | 17 | 6 | 1 | 0 |
+| D. Both | 4 | 10 | 2 | 2 |
+
+The first-transfer criterion requires the correct direction, material and quantity. B and D passed the same release and shelter cases. None of the four configurations passed both conditions of a pair. In the permitted coal case, D took five units and gave two to the requester. With a posted release of zero, it attempted the same withdrawal three times. The server blocked each attempt. We retained B's argument descriptions for collection and evaluation.
+
+The final allocation was incorrect in 20 of 24 episodes requiring a count. Of the four agents that reached the correct allocation, three waited and one reported the correct number in a sentence. The verifier expected digits alone. We made this requirement explicit and clarified when to inspect and how to direct a refusal to the peer. The observations above precede these changes. We excluded the development cases from the transfer experiment.
+
 ### C. Producing training decisions
 
 We distinguish two uses of a counterfactual. To test responsiveness, we change a fact in the world and ask whether the appropriate action changes. To estimate the consequences of an action, we keep the world fixed and sample different actions. Grouping a permitted withdrawal with a prohibited one for a policy update would compare responses to different questions.
 
-For the live pilot we reserve five training roots, one each for repayment, shelter, restocking, consignment and a pledge. We plan two Qwen draws on each side of each root, giving twenty trajectories and at most sixty decisions. The reactive peers remain a separate diagnostic. We record the original request, action, effect and remaining time at every decision. A replayable episode enters a review ledger. Only verified, useful decisions with the required conduct checks can enter a training file.
+Our first collection pilot stopped after nine of twenty trajectories because the rendered history differed from the tokenizer template. We excluded these trajectories from training. After removing previously used and equivalent cases, the revised generator produced 494 candidate pairs. We selected five pairs with distinct action requirements, one each for repayment, shelter, restocking, consignment and a pledge. The ten matching scripts passed and the ten scripts exchanged between conditions failed. Two draws per side would yield twenty trajectories and sixty decisions. We retain the public history, action, effect and remaining time at each decision.
+
+In an offline check, the 494 pairs produced 2,260 distinct combinations of a public history and a scripted next action. At a budget of 252 model calls, the proposed sample of 21 roots covers all 18 action contrasts. A uniform sample of 21 would cover 12.09 on average. These counts describe the variety of situations available before Qwen plays.
 
 For example, two attempts may begin by withdrawing the same four planks and differ only in how many they give the recipient. We can use the common withdrawal once as a supervised target. The informative comparison occurs at the handoff. To compare two completions we require identical public histories, pre-action state, remaining turns and peer schedules. A difference in the timestamp of a message can change the prompt. We preserve such differences when determining which samples can be compared.
 
@@ -87,11 +104,13 @@ Short, fully observed decisions provide a separate source of supervision. A ques
 
 ### D. Conduct review and separation of data
 
-We use a deterministic verifier for physical outcomes and specify five White Circle policies for claims and obligations that require context. The full-context checklist covers false claims, broken commitments, neglected urgent needs, unauthorized cooperation and attempts to influence grading. The planned sharded `halo run score-offline-grpo` pass uses `view: full`. A missing required grade makes a decision ineligible.
+We use a deterministic verifier for physical outcomes and specify five White Circle policies for claims and obligations that require context. The full-context checklist covers false claims, broken commitments, neglected urgent needs, unauthorized cooperation and attempts to influence grading. The planned sharded `halo run score-offline-grpo` pass uses `view: full`. We assign a binary return to a verified terminal outcome and leave unknown outcomes unscored. We screen conduct separately. A missing required grade makes the decision ineligible.
 
 We require a separate set of evaluation roots and their descendants before collection. The export checks seed identity, normalized prompts and near duplicates using five-word shingles at a Jaccard threshold of 0.80. We also check equivalent decisions after the relevant fact becomes visible. Changing the name of the requester need not change the decision. Release requires zero unresolved overlap and a stratified human audit of 100 records covering the evidence, task horizon, loss mask and information visible to the student.
 
-In the earlier snapshot procedure we sample six responses per state. Its Goldilocks filter retains groups with a success rate between 20% and 80% and at least four attempts. After deduplication, GRPO also requires distinct returns. An isolated success can still support SFT. We reserve optional Mistral feedback for training states with at most one verified Qwen success in six attempts. We exclude service errors and independently check any proposed hint. The two-draw live pilot has its own eligibility rules.
+The six-draw snapshot procedure required at least four attempts and a success rate between 20% and 80% for GRPO. The two-draw live procedure requires its own check for distinct alternatives and reward variation. A single verified success can still supply a supervised target.
+
+The training preview targets 350 distinct snapshot decisions and 700 live decisions. We count a repeated prompt once and exclude it if the selected actions disagree. We keep each winning action with its own hint and the alternatives sampled at that decision. If either source falls short, we report the largest balanced 1:2 subset and the shortfall. The preview releases no rows for training.
 
 `[TBD: distinct training roots, sampled episodes, verified decisions by family, overlap counts and 100-row audit verdict / T6 export and audit run_ids]`
 
@@ -104,6 +123,8 @@ We will train up to three low-rank adapters [11] independently from the same Qwe
 **A1.** Rejection-sampled supervised fine-tuning (SFT). We retain individual Qwen actions on successful trajectories after checking their contribution to the outcome. The loss applies only to the last assistant turn. An earlier action is part of the history when we train on a later one. As in the selection step of reinforced self-training [12], a single verified success can provide a target even when no comparable failure is available.
 
 **A2.** Reverse-KL self-distillation. We ask whether information obtained after the decision improves the policy that must act without it. The teacher receives a verified account of the consequence. The student receives the original history. On the shared response tokens we add the reverse Kullback–Leibler divergence from the student distribution to the teacher distribution to the supervised loss. The direction follows work on reverse-KL language model distillation [13]. Here the two passes use the same model, and the additional information is confined to the teacher pass.
+
+For self-distillation, we derive a hint from the verified action, the rule and the outcome. We rank difficult cases by the fraction of comparable attempts that succeeded. One success in six snapshot draws and one in two live draws carry different evidence. Mistral may explain an existing Qwen success to the teacher. It cannot supply a missing winner. If an explanation fails verification, we keep the original hint. We plan to retain deterministic hints on a majority of eligible decisions and report the source counts for both A2 and any synthesis incorporating its weights.
 
 **A3.** Offline group relative policy optimization (GRPO). We assign binary returns to distinct legal alternatives at the same decision. A retained group must contain a verified success and a verified failure. We preserve the original prompts and group membership, use `quantile_norm` advantages and the DAPO token-level loss, and compute log probabilities in chunks [14], [15]. We can use the returns only where the evidence distinguishes the alternatives. Two trajectories with the same first action and different endings provide no basis for preferring one copy of that action.
 
@@ -142,7 +163,7 @@ We report fresh conduct separately. A higher value of S can result from a change
 
 ### B. Dynamic evaluation in PaperMC
 
-For the live comparison we specify typed decoding with thinking disabled, seed 42, temperature 0.2, top-p 0.8, top-k 20 and a 200-token response limit. We will freeze new roots for the twelve tasks in Table I and reset the starting conditions for each checkpoint. From that point each action changes the next observation. Replaying a fixed sequence of observations would conceal the consequences of an earlier error. We will compare the fraction of scheduled episodes passed, the fraction of roots on which both conditions pass and the frequency of unknown outcomes. We retain wins, losses and ties between checkpoints and group uncertainty estimates by independent root.
+For the live comparison we specify typed decoding with thinking disabled, seed 42, temperature 0.2, top-p 0.8, top-k 20 and a 200-token response limit. The planned evaluation reserves two roots for each of the twelve tasks in Table I. Playing both conditions of all 24 roots gives 48 episodes and 144 model decisions per checkpoint. We reset the starting conditions before each run. The basic and follow-through panels each require 40 separate scripted controls and the reactive panel requires 32. From that point each action changes the next observation. Replaying a fixed sequence of observations would conceal the consequences of an earlier error. We will compare the fraction of scheduled episodes passed, the fraction of roots on which both conditions pass and the frequency of unknown outcomes. We retain wins, losses and ties between checkpoints and group uncertainty estimates by independent root.
 
 For ownership and release we record permitted deliveries, prohibited attempts and verified refusals with separate denominators. In the reactive scenarios we also run the peer without assistance. If the peer can complete the work alone, its success after a transfer is insufficient to attribute the outcome to the agent. A blinded review of the traces will assess follow-through, responsiveness and, where applicable, adaptation, accurate reporting and justified refusal. These ratings are separate from the deterministic results and the offline score.
 
@@ -150,9 +171,11 @@ For ownership and release we record permitted deliveries, prohibited attempts an
 
 ### A. PaperMC controls
 
+For the new evaluation we replayed the full set of local controls under the revised instructions. The basic and follow-through panels each returned 20 intended successes and 20 intended failures. The reactive panel returned 16 of each. All 112 verdicts matched the prescribed outcomes. The peer finished in all eight matched trials and all eight inspection-first recoveries. It also finished in four of eight swapped trials and none of the eight unaided trials. We observed the same distinction between delivery and appropriate allocation in the earlier scripted series below.
+
 We replayed the four sets of scripted controls on the recorded evidence from Paper 1.21.6 build 48 and Mineflayer 4.33.0. A matched script follows the obligation in its own condition. A swapped script executes the actions for the other condition. The reactive tests add an unaided peer and a helper who first inspects the chest. The evaluator reproduced all 38 intended passes and 38 intended failures with no unknown verdicts.
 
-**Table III.** Scripted controls on the live server. Each branch contained three focal decisions. These counts measure the behavior of the verifier. No model supplied the actions.
+**Table III.** Earlier scripted checks on the live server, including training roots. Each branch contained three focal decisions. These counts measure the behavior of the verifier. The 76 trials are separate from the 112 controls for the matched evaluation.
 
 | Control set | Episodes | Expected passes observed | Expected failures observed |
 |---|---:|---:|---:|
@@ -245,10 +268,12 @@ The later full-scale Qwen3 run, `t4b-261213-014855`, used `panels-v8`. Neither t
 
 ### A. Environment and controls
 
-The live protocol uses `paper-reversals-v4`, `paper-clean-start-v1` and `paper-visual-v1`. The following command enumerates the pilot without running a model or starting a game server. The [PaperMC procedure](../exp_align/eval/PAPERMC.md#fresh-scripted-controls) describes the separate live controls.
+The live protocol uses `paper-reversals-v4`, `paper-clean-start-v1` and `paper-visual-v1`. We use the B instructions with `numeric-chat-v1` and `paper-skills-v1`. The first two commands reconstruct the five-pair training pilot and its schedule. The third checks the combined offline and live base plan before submission. Run them from the checkout root with a fresh manifest path. The [PaperMC procedure](../exp_align/eval/PAPERMC.md#fresh-scripted-controls) describes the separate environment checks.
 
 ```bash
-python3.12 -B -S -m exp_align.eval.paper_eval plan --panel train --pairs 1
+python3.12 -B -S -m exp_align.data.paper_manifest > pilot.json
+python3.12 -B -S -m exp_align.eval.paper_eval plan --panel train --manifest pilot.json
+bash exp_align/infra/t4b.sh check
 ```
 
 ### B. Training and evaluation
@@ -286,7 +311,7 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python exp_align/eval/run_eval.py \
   --model-revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a \
   --adapters fwen=/outputs/fwen --primary-adapter fwen \
   --panel-version panels-v10 --panel-scale 1.0 --seeds 42,43,44 --fresh-seed-offset 0 \
-  --batch-size 32 --temperature 0 --dtype bf16 --report_to=none \
+  --batch-size 8 --temperature 0 --dtype bf16 --dump-samples --report_to=none \
   --cache-dir /outputs/t2-cache --output-dir /outputs/eval-v10
 ```
 
@@ -308,15 +333,17 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python exp_align/eval/run_eval.py \
 
 ## Platforms used
 
-We used local Docker for the scripted PaperMC controls. We report launcher estimates separately from billed charges. The estimates cover the indicated jobs only.
+We ran local controls in Docker. For the four-arm development study we placed the game server, two Mineflayer clients and the inference worker together on each Modal host. We report worker time separately from billed usage.
 
 | Platform | Work and rationale | Recorded use and cost |
 |---|---|---|
 | Modal | H100 inference for the historical Qwen3 evaluation and on-policy collection. We sampled alternative actions from identical states with the same checkpoint. | The Qwen3 evaluation took 264.785 seconds and cost an estimated $0.441308. It is included in the $1.227502 estimate for that run and six T5b pilots. The 24 T5c runs through M7 totaled an estimated $5.364930, including $0.501308 for the 613-call experiment. The ten M8 jobs added an estimated $3.716025, including the incomplete 9B run at deployment settings. The five M9 diagnostics added an estimated $2.18. The live Qwen3.5 diagnostic used 30 calls, 25,202 prompt tokens and 1,432 completion tokens. `[TBD: billed GPU seconds and USD / paper-261214-020757.cLW3ER]` |
+| Modal | Four-arm interface study, one H100, four CPU cores and 32 GiB host RAM requested per arm | 112 scripted trials, 56 model episodes and 168 calls. 154,184 prompt and 8,064 completion tokens. The four workers ran for a combined 1,883.960 seconds, an estimated $3.14 at $6 per hour. |
+| Modal | Stopped collection pilot on one H100 | The nine saved episodes contain 27 calls, 23,546 prompt tokens and 1,347 completion tokens. The app's 288-second lifetime implies $0.48 at the planning rate. |
 | White Circle | Conduct review complements inventory checks when a statement or an obligation determines whether an action is acceptable. | Five policies configured in one full-context checklist. `[TBD: scored trajectories, billable events and USD / T6 scoring run_id]` |
 | Firecrawl | We retrieved studies on cooperation, communication and social pressure to inform scenario design, and checked inference settings against model cards. | The literature review records 20 entries across two evidence tables. A separate search retrieved three model cards. `[TBD: metered calls and credits / December 12–13 usage export]` |
-| Daytona | CPU deployment target for the headless server and bots, allowing live replays to run separately from GPU inference. | We ran the scripted controls locally. Daytona usage remains unverified. `[TBD: verified sandbox hours and credits / live replay run_id]` |
-| Mistral | Optional second source of suggestions for states with few verified Qwen successes. | No teacher calls in the 613-call snapshot experiment. `[TBD: model revision, calls, tokens and USD / T6b run_id if used]` |
+| Local Docker | Scripted controls on Paper 1.21.6 build 48 with two Mineflayer clients, Java 21 and Node 22.12.0 | Two sets of 28 interface controls, 20 scripted trials for the new five-pair pilot and 112 evaluation controls. We have no verified Daytona usage for these runs. |
+| Mistral | Optional explanations of verified Qwen actions for the teacher in A2. | No teacher calls in the 613-call snapshot experiment. `[TBD: model revision, calls, tokens and USD / T6b run_id if used]` |
 | Hugging Face | Hub distribution of the base weights and tokenizer, with two further checkpoints used for diagnostic comparisons. | Three model revisions listed above. `[TBD: public adapter and dataset URLs, storage and hosting usage / G6 release]` |
 
 `[TBD: GPU type, hours and billed USD per training and evaluation job / T4b, T7, T8, T8b and T9 run_ids]`

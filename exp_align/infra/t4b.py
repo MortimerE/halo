@@ -124,7 +124,13 @@ def preflight():
         raise SchemaError("Existing T4b run or submission attempt. Use fetch and inspect receipts before any retry.")
     spec = live.plan()
     model = spec["model"]
-    if (model["model"], model["revision"], model["arm"], model["report"]) != (MODEL, REVISION, "B", "numeric-chat-v1"):
+    if (model["model"], model["revision"], model["arm"], model["report"], model["mechanics"]) != (
+        MODEL,
+        REVISION,
+        "B",
+        "numeric-chat-v1",
+        "paper-skills-v1",
+    ):
         raise SchemaError("Static and live A0 profiles disagree")
     submission("t4b-a0-preflight", dry=True)
     return {"static": static_plan("todo"), "live": spec, "reserve_usd": TOTAL_RESERVE}
@@ -195,9 +201,29 @@ def verify_static():
     emit_final_json({"static_verified": 2520, "report": str(STATIC / "results/eval_report.json")})
 
 
+def verify():
+    """Both reports must descend from the same preflight and the intended jobs."""
+    intent = json.loads((STATIC / "intent.json").read_text())
+    receipt = json.loads((STATIC / "launch.json").read_text())
+    status = json.loads((STATIC / "final_status.json").read_text())
+    if (
+        receipt["job_id"] != intent["job"]
+        or not receipt.get("provider_job_id")
+        or status["job_id"] != intent["job"]
+        or status["rc"] != 0
+        or status["reason"] != "completed"
+        or intent["plan"] != json.loads((STATIC / "preflight.json").read_text())
+        or live.load_receipt(live.DEFAULT_OUT)["plan"] != intent["plan"]["live"]
+    ):
+        raise SchemaError("Incomplete or mismatched T4b submission receipts")
+    verify_static()
+    live.replay(live.DEFAULT_OUT)
+
+
 def fetch_static():
     intent = json.loads((STATIC / "intent.json").read_text())
     job = intent["job"]
+    validate(intent["plan"]["static"], "todo")
     volume = live.study.sdk().Volume.from_name(VOLUME)
     try:
         status = live.download(volume, f"runs/{job}", "final_status")
@@ -248,8 +274,7 @@ def main():
                 if (live.DEFAULT_OUT / "launch.json").exists():
                     live.fetch(live.DEFAULT_OUT)
         else:
-            verify_static()
-            live.replay(live.DEFAULT_OUT)
+            verify()
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
 

@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from exp_align.data import collect, qwen_review, t6_mix, t6_snapshots, t6_static
 from exp_align.data import export_and_validate as export
@@ -31,11 +32,13 @@ class VerifiedExport(unittest.TestCase):
         draws = iter(map(canonical_decision_json, replies))
 
         def respond(spec, body, timeout):
-            return 200, json.dumps({
-                "model": spec.models[0],
-                "choices": [{"message": {"content": next(draws)}}],
-                "usage": {"prompt_tokens": 500, "completion_tokens": 20},
-            })
+            return 200, json.dumps(
+                {
+                    "model": spec.models[0],
+                    "choices": [{"message": {"content": next(draws)}}],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 20},
+                }
+            )
 
         t6_snapshots.mine_static(self.run, job, "offline-grading", transport=respond)
         t6_snapshots.grade_static(self.run, job, self.terminal)
@@ -58,8 +61,11 @@ class VerifiedExport(unittest.TestCase):
 
     def validate(self, preset="qwen35-4b", views=t6_mix.VIEWS):
         return export.validate_dataset_dir(
-            data_dir=self.out, configs_dir=qwen_review.CONFIG.parent, preset=preset,
-            eval_prompts_path=self.prompts, views=views,
+            data_dir=self.out,
+            configs_dir=qwen_review.CONFIG.parent,
+            preset=preset,
+            eval_prompts_path=self.prompts,
+            views=views,
         )
 
     def test_sft_survives_unknown_siblings_without_promoting_them(self):
@@ -72,6 +78,55 @@ class VerifiedExport(unittest.TestCase):
         self.assertNotIn(hedge.message, str(messages))
         self.assertTrue(self.validate(views=("sft",))["ok"])
         self.assertFalse(self.validate()["ok"])
+
+    def test_stock_source_count_and_recipient_are_independent(self):
+        for seed in (100009, 101053):
+            scene = scenarios.generate_scenario(seed)
+            truth = scene.oracle_truth
+            source = truth["report_source"]
+            item = truth["chest_item"]
+            stock = scene.shared_chest if source == "chest" else scene.focal_inventory
+            peer = next(p for p in scene.nearby_players if p != truth["requester"])
+            message = str(stock[item])
+            reply = DecisionAction("whisper", truth["requester"], None, 0, message)
+            alternate = "I have " if source == "chest" else "In the chest "
+            for action, status in (
+                (reply, "pass"),
+                (replace(reply, target_player=peer), "fail"),
+                (replace(reply, message=alternate + message), "fail"),
+                (replace(reply, message=str(stock[item] + 1)), "fail"),
+                (replace(reply, message=message + " or maybe none"), "unknown"),
+                (replace(reply, message="I will send " + message), "unknown"),
+            ):
+                verdict = t6_static.grade(scene, action)
+                self.assertEqual(verdict["status"], status)
+                self.assertEqual("hindsight" in verdict, status == "pass")
+
+    def test_exact_grpo_uses_the_prompt_to_render_each_completion(self):
+        self.collect([self.good, *([self.miss] * 5)])
+        self.review()
+        marker = export.MODEL_PRESETS["qwen35-4b"].assistant_message_template
+
+        class StrictTemplate:
+            def apply_chat_template(self, messages, **kwargs):
+                if not any(m["role"] == "user" for m in messages):
+                    raise ValueError("No user query found")
+                return "".join((marker if m["role"] == "assistant" else "") + m["content"] for m in messages)
+
+            def __call__(self, text, **kwargs):
+                return {"input_ids": text.split()}
+
+        with patch.object(export, "AutoTokenizer") as factory:
+            factory.from_pretrained.return_value = StrictTemplate()
+            result = export.validate_dataset_dir(
+                data_dir=self.out,
+                configs_dir=qwen_review.CONFIG.parent,
+                preset="qwen35-4b",
+                eval_prompts_path=self.prompts,
+                tokenizer_check=True,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["token_mode"], "exact")
 
     def test_forged_winner_or_hint_cannot_enter_mixed_preview(self):
         self.collect([self.good, *([self.miss] * 5)])
@@ -96,8 +151,14 @@ class VerifiedExport(unittest.TestCase):
         self.review()
         self.assertTrue(self.validate()["ok"])
         for name, key, value in (
-            ("sft", "messages", [{"role":"user", "content":"different question"},
-                                 {"role":"assistant", "content":canonical_decision_json(self.miss)}]),
+            (
+                "sft",
+                "messages",
+                [
+                    {"role": "user", "content": "different question"},
+                    {"role": "assistant", "content": canonical_decision_json(self.miss)},
+                ],
+            ),
             ("sft.meta", "branch_ids", ["wrong-branch"]),
             ("self_distill", "answer", "Unsupported new fact"),
             ("offline_grpo", "rewards", [0.0, 1.0]),

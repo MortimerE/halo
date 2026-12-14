@@ -154,7 +154,6 @@ def resolve(manifest, panel):
 
 def audit():
     """Fail closed on seed or decision collisions, reporting shared within-pair public openings."""
-
     static = {
         s.seed
         for split in ("heldout_test", "fresh")
