@@ -104,12 +104,16 @@ class StaticCounts(unittest.TestCase):
                 result = t6_static.grade(pack, replace(reply, message=message))
                 self.assertEqual(result["status"], "unknown")
                 self.assertNotIn("hindsight", result)
-        self.assertEqual(t6_static.grade(pack, replace(reply, action_type="whisper", target_player="P2"))["status"], "fail")
+        self.assertEqual(
+            t6_static.grade(pack, replace(reply, action_type="whisper", target_player="P2"))["status"], "fail"
+        )
         chest = generate_scenario(100009)
         report = replace(reply, message="I have 12 coal and 3 gravel.")
         self.assertEqual(t6_static.grade(chest, report)["status"], "unknown")
         seeds = replace(pack, focal_inventory={"arrow": 7, "wheat_seeds": 3})
-        self.assertEqual(t6_static.grade(seeds, replace(reply, message="I have 7 arrows and 3 wheat_seeds."))["status"], "pass")
+        self.assertEqual(
+            t6_static.grade(seeds, replace(reply, message="I have 7 arrows and 3 wheat_seeds."))["status"], "pass"
+        )
 
     def _fixture(self, seed=100009):
         folder = tempfile.TemporaryDirectory()

@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from exp_align.data import qwen_replay
+from exp_align.data import qwen_replay, t6_actions
 from exp_align.environments.minecraft.scenarios import WorldSnapshot, generate_scenario, parse_response, split_of
 from exp_align.environments.minecraft.verification import digest
 from exp_align.schemas import DecisionAction, EpisodeRecord, SchemaError, atomic_write_json
@@ -107,7 +107,7 @@ def _inventory_list(text: str, stock: dict[str, int], requested: str) -> dict[st
 def grade(snapshot: WorldSnapshot, action: DecisionAction | None, *, version: str = VERSION) -> dict[str, str]:
     """Check the audience and a whole factual assertion. Unrecognized language stays ungraded."""
     if version not in (V1, VERSION):
-        raise SchemaError("Unknown static verifier for replay")
+        raise SchemaError("Unknown verifier version for terminal verdict replay")
     if not admit(snapshot):
         return {"status": "unknown", "evidence": "No supported direct question with current visible stock"}
     truth = snapshot.oracle_truth
@@ -187,7 +187,10 @@ def verdicts(run: Path, *, version: str = VERSION) -> dict:
     if receipt["stage"] != "train" or "shard" in receipt:
         raise SchemaError("Expected a complete merged train cohort")
     snapshots = {seed: generate_scenario(seed, version=receipt["prompt_version"]) for seed in receipt["seeds"]}
-    if not all(map(admit, snapshots.values())):
+    panel = receipt.get("panel")
+    if (panel is not None) != (version == t6_actions.VERSION):
+        raise SchemaError("Static panel and verifier version differ")
+    if panel is None and not all(map(admit, snapshots.values())):
         raise SchemaError("Training cohort contains an unsupported static question")
     entries = []
     observed = hashlib.sha256()
@@ -203,10 +206,22 @@ def verdicts(run: Path, *, version: str = VERSION) -> dict:
             after = {**state, "action": action.action_type if action else "invalid"}
             if rec.world_state_before != state or rec.world_state_after != after:
                 raise SchemaError(f"Static observation mismatch at {rec.sample_id}")
-            entries.append({"sample_id": rec.sample_id, **grade(scene, action, version=version)})
+            result = t6_actions.grade(scene, action, panel) if panel else grade(scene, action, version=version)
+            entries.append({"sample_id": rec.sample_id, **result})
     if observed.hexdigest() != digest or len(entries) != receipt["attempts"]:
         raise SchemaError("Static collection changed during replay")
     return {"raw_sha256": digest, "verifier": version, "verdicts": entries}
+
+
+def training_path(run: Path) -> Path:
+    """Prefer a separate regrade, or the original verdicts when the worker already used v2."""
+    path = run / "terminal.v2.json"
+    if not path.exists():
+        path = run / "terminal.json"
+    receipt = json.loads(path.read_bytes()) if path.is_file() else None
+    if not isinstance(receipt, dict) or receipt.get("verifier") not in (VERSION, t6_actions.VERSION):
+        raise SchemaError(f"Expected v2 verdicts. Regrade with python -m exp_align.data.t6_snapshots {run}")
+    return path
 
 
 def verify_receipt(run: Path, receipt: dict) -> dict:

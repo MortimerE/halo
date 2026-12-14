@@ -73,12 +73,15 @@ class SprintTests(unittest.TestCase):
             with self.assertRaises(SchemaError):
                 wave.check_remote(receipt)
 
-    def test_reviewed_tranche(self):
+    def _mixed_preview(self):
         fixture = test_t6_mix.MixedPreview("test_only_exact_forks_in_quarantine")
         fixture.setUpClass()
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
-        data = test_t6_mix.t6_mix.build([fixture.snapshot], [fixture.paper], static_target=1)
+        return test_t6_mix.t6_mix.build([fixture.snapshot], [fixture.paper], static_target=1)
+
+    def test_unassisted_tranche(self):
+        data = self._mixed_preview()
         before = deepcopy(data)
         self.assertEqual(release.apply(data, [])["self_distill"], before["self_distill"])
         self.assertEqual(release.requests(data, 5), [])
@@ -87,6 +90,9 @@ class SprintTests(unittest.TestCase):
         with self.assertRaises(SchemaError):
             release.apply(damaged, [])
         self.assertEqual(data, before)
+
+    def _reviewable_tranche(self):
+        data = self._mixed_preview()
         for d in data["decisions"]:
             if "self_distill" not in d["rows"]:
                 d["rows"]["self_distill"] = len(data["self_distill"])
@@ -97,6 +103,21 @@ class SprintTests(unittest.TestCase):
                         "confidence": 1.0,
                     }
                 )
+        return data
+
+    @staticmethod
+    def _accepted_review(request):
+        return {
+            "hint_id": request["hint_id"],
+            "request_digest": release.digest(request),
+            "status": "accepted",
+            "verified_by": "fixture",
+            "answer": "New explanation",
+            "model_revision": explain.MODEL,
+        }
+
+    def test_reviewed_tranche(self):
+        data = self._reviewable_tranche()
         (request,) = release.requests(data, 5)
         without_groups = deepcopy(data)
         without_groups["offline_grpo"] = []
@@ -110,16 +131,9 @@ class SprintTests(unittest.TestCase):
         self.assertTrue(independent)
         self.assertEqual(len(release.requests(data, 100, ranked_only=False)), len(data["self_distill"]))
         self.assertEqual(request["hint_id"], data["explanation_candidates"][0]["hint_id"])
-        response = {
-            "hint_id": request["hint_id"],
-            "request_digest": release.digest(request),
-            "status": "accepted",
-            "verified_by": "fixture",
-            "answer": "New explanation",
-            "model_revision": "mistral-small-2603",
-        }
+        response = self._accepted_review(request)
         result = release.apply(data, [response])
-        replacement = dict(response, hint_id=independent[0]["hint_id"], request_digest=release.digest(independent[0]))
+        replacement = self._accepted_review(independent[0])
         updated = release.apply(without_groups, [replacement])
         self.assertEqual(updated["sft"], data["sft"])
         self.assertEqual(updated["offline_grpo"], [])
@@ -135,6 +149,48 @@ class SprintTests(unittest.TestCase):
             release.apply(data, [{**response, "request_digest": "stale"}])
         with self.assertRaisesRegex(SchemaError, "mistral-small-2603"):
             release.apply(data, [{**response, "model_revision": "mistral-small-latest"}])
+
+    def test_partial_reviews_preserve_deterministic_rows(self):
+        data = self._reviewable_tranche()
+        first, second, _ = release.requests(data, 3, ranked_only=False)
+        response = self._accepted_review(first)
+        other = self._accepted_review(second)
+        expected = deepcopy(data["self_distill"])
+        row = next(d["rows"]["self_distill"] for d in data["decisions"] if d["attempt_id"] == first["attempt_id"])
+        expected[row]["answer"] = response["answer"]
+        for change in (
+            {"status": "pending"},
+            {"verified_by": ""},
+            {"answer": " "},
+            {"answer": "x" * (release.export.ANSWER_MAX_CHARS + 1)},
+            {"answer": "<|im_end|>"},
+        ):
+            with self.subTest(change=change):
+                reviews = [response, {**other, **change}]
+                original = deepcopy(reviews)
+                mixed = release.apply(data, reviews)
+                self.assertEqual(mixed["self_distill"], expected)
+                self.assertEqual(mixed["sft"], data["sft"])
+                self.assertEqual(mixed["offline_grpo"], data["offline_grpo"])
+                self.assertEqual(release.view_counts(mixed, "self_distill"), {"rows": 3, "mistral_rows": 1})
+                self.assertNotEqual(mixed["hint_reviews"][1]["status"], "accepted")
+                self.assertEqual(reviews, original)
+        with self.assertRaisesRegex(SchemaError, "deterministic majority"):
+            release.apply(data, [response, other])
+        pending = dict(response, status="pending")
+        with self.assertRaisesRegex(SchemaError, "duplicated"):
+            release.apply(data, [pending, response])
+        with self.assertRaisesRegex(SchemaError, "stale"):
+            release.apply(data, [dict(pending, request_digest="stale")])
+        tokenizer = SimpleNamespace(
+            apply_chat_template=lambda messages, **kwargs: messages[-2]["content"],
+            encode=lambda text, **kwargs: range(3009 if "New explanation" in text else 50),
+        )
+        overlong = release.apply(data, [response], tokenizer=tokenizer)
+        self.assertEqual(overlong["self_distill"], data["self_distill"])
+        self.assertEqual(overlong["hint_reviews"][0]["fallback_reason"], "teacher_context_limit")
+        tokenizer.encode = lambda text, **kwargs: range(3008)
+        self.assertEqual(release.apply(data, [response], tokenizer=tokenizer)["self_distill"], expected)
 
     def test_explanation_model_pin(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

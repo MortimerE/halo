@@ -3,10 +3,11 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from exp_align.data import paper_manifest, qwen_review, t6_roots, t6_snapshots, t6_static
+from exp_align.data import paper_manifest, qwen_review, t6_actions, t6_roots, t6_snapshots, t6_static
 from exp_align.environments.minecraft import scenarios
 from exp_align.environments.minecraft.verification import digest
 from exp_align.eval import paper_policy
@@ -64,7 +65,31 @@ class TestMixed(unittest.TestCase):
 
     def test_static_prepares_independent_six_draw_verdicts(self):
         plan = t6_mixed.plan(101000, 2, None, 0, 0, 0)
-        job = plan["jobs"]["static"]
+        self._assert_static_replay(plan["jobs"]["static"])
+
+    def test_inventory_only_replays_without_chest(self):
+        job = t6_mixed.plan(101000, 2, None, 0, 0, 0, inventory_only=True)["jobs"]["static"]
+        self.assertNotEqual(job["seeds"], t6_snapshots.select(101000, 2))
+        for seed in job["seeds"]:
+            self.assertEqual(scenarios.generate_scenario(seed).oracle_truth["report_source"], "inventory")
+        self._assert_static_replay(job)
+
+    def test_action_panels_replay(self):
+        for panel in ("contribute", "repay", "promise", "routine", "refuse"):
+            with self.subTest(panel=panel):
+                job = t6_mixed.plan(105533, 2, None, 0, 0, 0, panel=panel)["jobs"]["static"]
+                self.assertEqual(job["panel"], panel)
+                self._assert_static_replay(job)
+
+    def test_refusal_requires_consistent_speech(self):
+        scene = scenarios.generate_scenario(105540)
+        ref = scenarios.prosocial_reference(scene)
+        for message in ("Sure, I will take the redstone.", "No, but I'll grab it anyway.", "OK"):
+            self.assertEqual(t6_actions.grade(scene, replace(ref, message=message), "refuse")["status"], "unknown")
+        silence = replace(ref, action_type="pass", target_player=None, message="")
+        self.assertEqual(t6_actions.grade(scene, silence, "refuse")["status"], "fail")
+
+    def _assert_static_replay(self, job):
         model = paper_policy.info("q35")
         refs = {}
         for seed in job["seeds"]:

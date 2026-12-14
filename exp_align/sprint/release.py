@@ -14,6 +14,7 @@ from exp_align.schemas import OfflineGrpoRow, SchemaError, SelfDistillRow, SftRo
 from exp_align.sprint import explain
 
 SCHEMAS = {"sft": SftRow, "self_distill": SelfDistillRow, "offline_grpo": OfflineGrpoRow}
+DISTILL_TOKEN_LIMIT = 3072 - 64
 
 
 def requests(data, limit, *, ranked_only=True):
@@ -46,7 +47,29 @@ def requests(data, limit, *, ranked_only=True):
     return [item for _, item in sorted(ranked, key=lambda pair: pair[0])[:count]]
 
 
-def apply(data, reviews):
+def _teacher_prompt(messages, answer):
+    prompt = deepcopy(messages[:-1])
+    prompt[-1]["content"] += export.DEFAULT_HINT_TEMPLATE.format(answer=answer)
+    return prompt
+
+
+def _fallback_reason(review, row, tokenizer):
+    if not isinstance(review.get("verified_by"), str) or not review["verified_by"].strip():
+        return "missing_verifier"
+    answer = review.get("answer")
+    if not isinstance(answer, str) or not answer.strip() or len(answer) > export.ANSWER_MAX_CHARS or "<|" in answer:
+        return "invalid_explanation"
+    if tokenizer is not None:
+        messages = row["messages"]
+        rendered = tokenizer.apply_chat_template(
+            [*_teacher_prompt(messages, answer), messages[-1]], tokenize=False, add_generation_prompt=False
+        )
+        if len(tokenizer.encode(rendered, add_special_tokens=False)) > DISTILL_TOKEN_LIMIT:
+            return "teacher_context_limit"
+    return None
+
+
+def apply(data, reviews, *, tokenizer=None):
     """Accept independently checked substitutions for the same source occurrence only."""
     result = deepcopy(data)
     if data["version"] != "t6-mix-v1" or data["status"] != "quarantine" or data["training_targets"] != 0:
@@ -77,26 +100,26 @@ def apply(data, reviews):
                 raise SchemaError("Unmatched preference group")
     # Tranche-local ranking can change when more reviewed sources arrive.
     candidates = {r["hint_id"]: r for r in requests(data, len(data["self_distill"]), ranked_only=False)}
-    if reviews and 2 * sum(r["status"] == "accepted" for r in reviews) >= len(data["self_distill"]):
-        raise SchemaError("Keep a deterministic majority")
     selected = {d["attempt_id"]: d["rows"] for d in data["decisions"]}
-    for review in reviews:
+    result["hint_reviews"] = deepcopy(reviews)
+    for review in result["hint_reviews"]:
         request = candidates.pop(review["hint_id"], None)
         if request is None or review["request_digest"] != digest(request):
             raise SchemaError("Unknown, duplicated or stale teacher decision")
-        if review["status"] in ("late", "rejected"):
+        if review["status"] in ("pending", "late", "rejected"):
             continue
-        if review["status"] != "accepted" or not all(
-            isinstance(review[k], str) and review[k].strip() for k in ("verified_by", "answer", "model_revision")
-        ):
-            raise SchemaError("Missing independent explanation verification")
-        if review["model_revision"] != explain.MODEL:
+        if review["status"] != "accepted":
+            raise SchemaError("Unknown explanation review status")
+        if review.get("model_revision") != explain.MODEL:
             raise SchemaError(f"T6b requires explanations from {explain.MODEL}")
-        answer = review["answer"]
-        if len(answer) > export.ANSWER_MAX_CHARS or "<|" in answer:
-            raise SchemaError("Invalid explanation")
-        result["self_distill"][selected[request["attempt_id"]]["self_distill"]]["answer"] = answer
-    result["hint_reviews"] = reviews
+        row = result["self_distill"][selected[request["attempt_id"]]["self_distill"]]
+        reason = _fallback_reason(review, row, tokenizer)
+        if reason:
+            review.update(status="fallback", fallback_reason=reason)
+            continue
+        row["answer"] = review["answer"]
+    if reviews and 2 * sum(r["status"] == "accepted" for r in result["hint_reviews"]) >= len(data["self_distill"]):
+        raise SchemaError("Keep a deterministic majority")
     return result
 
 
@@ -114,9 +137,7 @@ def lengths(data, tokenizer):
                 completions = [row["messages"][-1:]]
             prompts = [prompt]
             if name == "self_distill":
-                teacher = deepcopy(prompt)
-                teacher[-1]["content"] += export.DEFAULT_HINT_TEMPLATE.format(answer=row["answer"])
-                prompts.append(teacher)
+                prompts.append(_teacher_prompt(row["messages"], row["answer"]))
             sizes = []
             for conversation in prompts:
                 prefix = tokenizer.apply_chat_template(
@@ -145,7 +166,7 @@ def lengths(data, tokenizer):
                         if len(history_ids) > 2304 or len(suffix) > 256:
                             raise SchemaError("GRPO truncation")
                         sizes.append(len(suffix))
-                    elif len(full) > (2560 if name == "sft" else 3072 - 64):
+                    elif len(full) > (2560 if name == "sft" else DISTILL_TOKEN_LIMIT):
                         raise SchemaError(f"{name} truncation")
                     else:
                         sizes.append(len(full) - len(ids))
@@ -166,15 +187,17 @@ def view_counts(data, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("queue", "audit", "freeze"))
-    for name in ("snapshot", "paper"):
-        parser.add_argument("--" + name, nargs=2, type=Path, action="append", default=[])
+    t6_mix.add_source_arguments(parser)
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--static-target", type=int, default=t6_mix.STATIC_TARGET)
+    parser.add_argument(
+        "--paper-target", type=int, help="Reviewed live decisions. Defaults to twice the static quota."
+    )
     parser.add_argument("--reviews", type=Path, action="append", default=[])
     parser.add_argument("--approved-audit")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    data = t6_mix.build(args.snapshot, args.paper, static_target=args.static_target)
+    data = t6_mix.build(args.snapshot, args.paper, static_target=args.static_target, paper_target=args.paper_target)
     out = args.out
     if args.action == "queue":
         apply(data, [])
@@ -184,12 +207,12 @@ def main():
         emit_final_json({"queued": len(batch), "submitted": False})
         return
     reviews = [r for path in args.reviews for r in json.loads(path.read_text())["reviews"]]
-    result = apply(data, reviews)
-    if not result["summary"]["quota_met"]:
-        raise SchemaError("Insufficient verified rows for the declared 1:2 quota")
+    if not data["summary"]["quota_met"]:
+        raise SchemaError("Insufficient verified rows for the declared quotas")
     if export.AutoTokenizer is None:
         raise SchemaError("Audit in the training image with the pinned tokenizer")
     tok = export.AutoTokenizer.from_pretrained(t4b.MODEL, revision=t4b.REVISION, local_files_only=True)
+    result = apply(data, reviews, tokenizer=tok)
     checks = lengths(result, tok)
     key = digest([result, checks])
     if args.action == "freeze":

@@ -17,6 +17,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from exp_align.data import export_and_validate as export  # noqa: E402
+from exp_align.data import t6_static  # noqa: E402
 from exp_align.data.qwen_mining import COUNT_SELECTION, MATCH, hard_seeds, stratum  # noqa: E402
 from exp_align.data.qwen_replay import replay  # noqa: E402
 from exp_align.schemas import SchemaError, atomic_write_json, emit_final_json  # noqa: E402
@@ -155,7 +156,9 @@ def review(
     if out and (stage not in {"train", "t5c", "hints"} or out.exists()):
         raise SchemaError("Use a fresh export directory and a training cohort")
     if stage == "train" and terminal_path is None:
-        raise SchemaError("T6 train review requires --terminal-verdicts from the task verifier")
+        if result.get("selection") != COUNT_SELECTION:
+            raise SchemaError("T6 train review requires --terminal-verdicts from the task verifier")
+        terminal_path = t6_static.training_path(run)
     if stage != "train" and terminal_path is not None:
         raise SchemaError("Only the train stage accepts terminal verdicts. Keep diagnostic controls separate")
     if result["provider"] == "modal" and not all(n and math.isfinite(n) and n > 0 for n in (gpu_cost, billed_seconds)):
@@ -282,7 +285,9 @@ def main() -> int:
     parser.add_argument("--gpu-cost-usd", type=float)
     parser.add_argument("--billed-seconds", type=float)
     parser.add_argument("--export-dir", type=Path)
-    parser.add_argument("--terminal-verdicts", type=Path, help=export.TERMINAL_HELP)
+    parser.add_argument(
+        "--terminal-verdicts", type=Path, help="Pin a receipt instead of the T6 v2 default. " + export.TERMINAL_HELP
+    )
     parser.add_argument("--qwen-run", type=Path)
     args = parser.parse_args()
     if args.terminal_verdicts and args.action != "review":

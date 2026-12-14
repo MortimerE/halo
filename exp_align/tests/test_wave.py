@@ -21,6 +21,42 @@ def invoke(module, *args):
 
 
 class WaveTests(unittest.TestCase):
+    def test_continue_a1_reads_the_whole_new_dataset_from_a_verified_step(self):
+        previous = {"checkpoint": "runs/old-a1/ckpt/checkpoint-78", "step": 78}
+        cmd = wave.command("a1", "more", "a" * 64, 843, 30, resume=previous)
+        self.assertIn("resume_from_checkpoint=/outputs/runs/old-a1/ckpt/checkpoint-78", cmd)
+        self.assertIn("ignore_data_skip=true", cmd)
+        self.assertIn("max_steps=131", cmd)
+        self.assertIn("more-a1", cmd)
+        with self.assertRaises(SchemaError):
+            wave.command("a2", "more", "a" * 64, 843, 30, resume=previous)
+        with self.assertRaises(SchemaError):
+            wave.command("a1", "old", "a" * 64, 843, 30, resume=previous)
+
+    def test_resume_requires_full_state_and_matching_adapter(self):
+        path = "runs/old-a1/ckpt/checkpoint-78"
+        files = [
+            "adapter_model.safetensors",
+            "adapter_config.json",
+            "trainer_state.json",
+            "optimizer.pt",
+            "scheduler.pt",
+            "rng_state.pth",
+        ]
+        source = {"checkpoint": path, "step": 78, "sha256": wave.hashlib.sha256(b"adapter").hexdigest()}
+        with patch.object(wave.t4b.live.study, "sdk") as sdk:
+            volume = sdk.return_value.Volume.from_name.return_value
+            volume.listdir.return_value = [SimpleNamespace(path=f"{path}/{name}", size=10) for name in files]
+            volume.read_file.side_effect = lambda p: [b'{"global_step":78}' if p.endswith("json") else b"adapter"]
+            wave.check_remote({"files": {}}, resume=source)
+            with self.assertRaises(SchemaError):
+                wave.check_remote({"files": {}}, resume={**source, "sha256": "0" * 64})
+            with self.assertRaises(SchemaError):
+                wave.check_remote({"files": {}}, resume={**source, "step": 79})
+            volume.listdir.return_value.pop()
+            with self.assertRaises(SchemaError):
+                wave.check_remote({"files": {}}, resume=source)
+
     def test_grpo_includes_assistant_marker_in_the_completion_budget(self):
         prompt = [{"role": "user", "content": "Question"}]
         reply = [{"role": "assistant", "content": "x" * 220}]
@@ -85,7 +121,7 @@ class WaveTests(unittest.TestCase):
             "status": "accepted",
             "answer": "Reviewed fixture explanation",
             "verified_by": "fixture",
-            "model_revision": "mistral-fixture",
+            "model_revision": "mistral-small-2603",
         }
         reviews = root / "responses.json"
         reviews.write_text(json.dumps({"reviews": [result]}))

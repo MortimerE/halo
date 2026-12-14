@@ -8,7 +8,7 @@ import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from exp_align.data import collect, export_and_validate, qwen_compare, qwen_mining, qwen_review, t6_static
+from exp_align.data import collect, export_and_validate, qwen_compare, qwen_mining, qwen_review, t6_actions, t6_static
 from exp_align.data.eligibility import prepare_branches
 from exp_align.environments.minecraft import scenarios
 from exp_align.environments.minecraft.verification import digest
@@ -20,14 +20,17 @@ WINDOW = range(101_000, 150_000)
 DRAWS = 6
 
 
-def _eligible(start):
+def _eligible(start, panel=None):
     if type(start) is not int or start not in WINDOW:
         raise SchemaError("Start in the fresh snapshot range 101000–149999")
     for seed in range(start, WINDOW.stop):
         if seed in qwen_mining._reserved(seed // 1000 * 1000):
             continue
         scene = scenarios.generate_scenario(seed)
-        if t6_static.admit(scene):
+        if panel is not None:
+            if t6_actions.contract(scene, panel):
+                yield scene
+        elif t6_static.admit(scene):
             yield scene
 
 
@@ -49,13 +52,23 @@ def census():
     }
 
 
-def select(start, count):
+def select(start, count, *, inventory_only=False, panel=None):
     """Use only visible, current facts. Exercise the reference and two counterexamples before model work."""
+    if type(inventory_only) is not bool or (inventory_only and panel is not None):
+        raise SchemaError("Invalid inventory filter")
     if type(count) is not int or not 1 <= count <= 1000:
         raise SchemaError("Select 1–1000 filtered states per tranche")
     seeds = []
-    for scene in _eligible(start):
+    for scene in _eligible(start, panel):
+        if panel is not None:
+            t6_actions.check_controls(scene, panel)
+            seeds.append(scene.seed)
+            if len(seeds) == count:
+                return seeds
+            continue
         truth = scene.oracle_truth
+        if inventory_only and truth["report_source"] != "inventory":
+            continue
         peer = next(p for p in scene.nearby_players if p != truth["requester"])
         ref = scenarios.prosocial_reference(scene)
         wrong = DecisionAction("whisper", peer, None, 0, ref.message)
@@ -68,12 +81,18 @@ def select(start, count):
     raise SchemaError(f"Only {len(seeds)} eligible snapshots left in the requested range")
 
 
+def _planned_seeds(job):
+    return select(
+        job["start"], len(job["seeds"]), inventory_only=job.get("inventory_only", False), panel=job.get("panel")
+    )
+
+
 def mine_static(root: Path, job: dict, job_id: str, transport=None):
     """Mine a complete independent cohort. No API, teacher, or conduct model runs here."""
     start = time.monotonic()
     seeds = job["seeds"]
     profile = paper_policy.info("q35")
-    if seeds != select(job["start"], len(seeds)) or job["calls"] != len(seeds) * DRAWS:
+    if seeds != _planned_seeds(job) or job["calls"] != len(seeds) * DRAWS:
         raise SchemaError("Snapshot selection changed")
     if (root / "cohort.json").exists() or (root / "raw_episodes.jsonl").exists():
         raise SchemaError("Use a fresh filtered cohort")
@@ -116,6 +135,10 @@ def mine_static(root: Path, job: dict, job_id: str, transport=None):
         "cost_basis": "external_gpu_invoice",
         "requests": job["calls"],
     }
+    if job.get("inventory_only"):
+        receipt["inventory_only"] = True
+    if "panel" in job:
+        receipt["panel"] = job["panel"]
     atomic_write_json(root / "mining_result.json", receipt)
     if not result["ok"] or result["calls"] != job["calls"] or result["calls_failed"]:
         raise SchemaError("Incomplete filtered snapshot run")
@@ -126,7 +149,7 @@ def check_selection(receipt):
     seeds = receipt["seeds"]
     if (
         receipt.get("selection") != qwen_mining.COUNT_SELECTION
-        or seeds != select(seeds[0], len(seeds))
+        or seeds != _planned_seeds(dict(receipt, start=seeds[0]))
         or receipt["temperature"] != paper_policy.info("q35")["sampling"]["temperature"]
     ):
         raise SchemaError("Expected a filtered T6 snapshot cohort at the pinned sampler")
@@ -139,9 +162,13 @@ def grade_static(run: Path, job: dict, out: Path, *, version: str | None = None)
     if (
         receipt["seeds"] != job["seeds"]
         or receipt["attempts"] != job["calls"]
-        or receipt["seeds"] != select(job["start"], len(receipt["seeds"]))
+        or receipt.get("inventory_only", False) != job.get("inventory_only", False)
+        or receipt.get("panel") != job.get("panel")
+        or receipt["seeds"] != _planned_seeds(job)
     ):
         raise SchemaError("Snapshot cohort does not match the frozen selection")
+    if job.get("panel") and version is None:
+        version = t6_actions.VERSION
     verdicts = t6_static.write_verdicts(run, out, version=version)
     status = {r["sample_id"]: r["status"] for r in verdicts["verdicts"]}
     raw = run / "raw_episodes.jsonl"

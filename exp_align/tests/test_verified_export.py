@@ -12,6 +12,7 @@ from exp_align.data import collect, qwen_review, t6_mix, t6_snapshots, t6_static
 from exp_align.data import export_and_validate as export
 from exp_align.environments.minecraft import scenarios
 from exp_align.schemas import DecisionAction, SchemaError, canonical_decision_json
+from exp_align.sprint import release
 from exp_align.tests.test_data_contracts import GRADE
 
 
@@ -105,6 +106,35 @@ class VerifiedExport(unittest.TestCase):
         with self.assertRaisesRegex(SchemaError, "replay"):
             t6_mix.build([(self.run, self.terminal)], [])
         self.assertEqual(original.read_bytes(), old)
+
+    def test_review_and_release_default_to_the_same_replayed_v2(self):
+        self.terminal = self.run / "terminal.v2.json"
+        pair = DecisionAction("chat", None, None, 0, "I have 7 arrows and 2 sticks.")
+        self.collect([pair, self.good, *([self.miss] * 4)])
+        original = self.run / "terminal.json"
+        t6_static.write_verdicts(self.run, original, version=t6_static.V1)
+        summary = qwen_review.review(self.run, gpu_cost=0.1, billed_seconds=2, out=None, parent=None)
+        self.assertEqual(summary["terminal_verdicts"]["verifier"], t6_static.VERSION)
+        mixed = t6_mix.build([(self.run,)], [])
+        self.assertEqual(mixed, t6_mix.build([(self.run, self.terminal)], []))
+        self.assertEqual(mixed["sft"][0]["messages"][-1]["content"], canonical_decision_json(pair))
+        queue = self.root / "queue"
+        args = ["release", "queue", "--snapshot", str(self.run), "--out", str(queue)]
+        with patch.object(sys, "argv", args), patch.object(release, "emit_final_json"):
+            release.main()
+        self.assertTrue((queue / "requests.json").exists())
+        self.terminal.write_bytes(original.read_bytes())
+        with self.assertRaisesRegex(SchemaError, "v2"):
+            t6_mix.build([(self.run,)], [])
+        self.terminal.unlink()
+        with self.assertRaisesRegex(SchemaError, "v2"):
+            qwen_review.review(self.run, gpu_cost=0.1, billed_seconds=2, out=None, parent=None)
+
+    def test_new_run_uses_its_native_v2_receipt(self):
+        self.terminal = self.run / "terminal.json"
+        self.collect([self.good, *([self.miss] * 5)])
+        qwen_review.review(self.run, gpu_cost=0.1, billed_seconds=2, out=None, parent=None)
+        self.assertEqual(t6_mix.build([(self.run,)], []), t6_mix.build([(self.run, self.terminal)], []))
 
     def test_stock_source_count_and_recipient_are_independent(self):
         for seed in (100009, 101053):

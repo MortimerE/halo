@@ -23,7 +23,7 @@ PRESET = "qwen35-4b"
 BATCH = 16
 
 
-def command(arm, name, audit, rows, minutes):
+def command(arm, name, audit, rows, minutes, *, resume=None):
     if not re.fullmatch("[a-z][a-z0-9-]{0,35}", name) or not re.fullmatch("[a-f0-9]{64}", audit):
         raise SchemaError("Invalid wave name or dataset identity")
     if type(rows) is not int or rows < 1 or minutes < 1:
@@ -66,6 +66,13 @@ def command(arm, name, audit, rows, minutes):
     ]
     if loss:
         cmd.extend(["--override", f"sdpg_loss={loss}"])
+    if resume is not None:
+        if arm != "a1" or resume["checkpoint"].startswith(f"runs/{name}-a1/"):
+            raise SchemaError("Continuation requires a separate A1 output directory")
+        # The saved step belongs to a different dataset. Restore the trainer but consume every new row once.
+        cmd.extend(["--override", f"resume_from_checkpoint=/outputs/{resume['checkpoint']}"])
+        cmd.extend(["--override", "ignore_data_skip=true"])
+        cmd.extend(["--override", f"max_steps={resume['step'] + math.ceil(rows / BATCH)}"])
     return [*cmd, "--dry-run"]
 
 
@@ -93,7 +100,33 @@ def verify(root):
     return manifest
 
 
-def _prepare(arm, name, manifest, minutes):
+def _resume_source(run):
+    manifest = verify(run.parent)
+    intent = json.loads((run / "intent.json").read_bytes())
+    source = json.loads((run / "verified.json").read_bytes())
+    job = intent["jobs"]["a1"]
+    step = source["steps"]
+    checkpoint = f"runs/{run.name}-a1/ckpt/checkpoint-{step}"
+    if (
+        not re.fullmatch("[a-z][a-z0-9-]{0,35}", run.name)
+        or intent["release"] != manifest
+        or source["status"] != "completed"
+        or source["volume"] != t4b.VOLUME
+        or source["job"] != job["job_id"]
+        or source["job"] != f"{run.name}-a1"
+        or source["adapter"] != f"{checkpoint}/adapter_model.safetensors"
+        or job["model_revision"] != t4b.REVISION
+        or job["method"] != "sft"
+        or job["effective_batch"] != BATCH
+        or type(step) is not int
+        or step < 1
+        or not re.fullmatch("[a-f0-9]{64}", source["sha256"])
+    ):
+        raise SchemaError("Expected a completed A1 checkpoint from the pinned model and release")
+    return {"checkpoint": checkpoint, "step": step, "sha256": source["sha256"], "audit": manifest["audit"]}
+
+
+def _prepare(arm, name, manifest, minutes, *, resume=None):
     method, _, dataset, loss = launch_sgo.ARMS[ARMS[arm]]
     view = dataset.split("/")[-1]
     if manifest is None:
@@ -105,7 +138,7 @@ def _prepare(arm, name, manifest, minutes):
             raise SchemaError(f"Missing {view}. Select eligible arms explicitly.")
         info = manifest["files"][view]
     rows = info.get("completions", info.get("rows"))
-    cmd = command(arm, name, audit, BATCH if manifest is None else rows, minutes)
+    cmd = command(arm, name, audit, BATCH if manifest is None else rows, minutes, resume=resume)
     receipt = t4b._cli("exp_align.infra.launch_gpu", cmd)
     if not receipt["ok"] or not receipt["dry_run"] or receipt["provider_job_id"] != "DRY_RUN":
         raise SchemaError("Training preflight failed")
@@ -196,6 +229,14 @@ def _prepare(arm, name, manifest, minutes):
         )
         if arm == "a2":
             summary.update(mistral_rows=info["mistral_rows"], deterministic_rows=rows - info["mistral_rows"])
+        if resume is not None:
+            if (
+                overrides.get("resume_from_checkpoint") != f"/outputs/{resume['checkpoint']}"
+                or overrides.get("ignore_data_skip") != "true"
+                or int(overrides["max_steps"]) != resume["step"] + math.ceil(rows / BATCH)
+            ):
+                raise SchemaError("A1 continuation schedule changed")
+            summary.update(resume=resume, max_steps=int(overrides["max_steps"]))
     return job, summary
 
 
@@ -218,18 +259,38 @@ def stage(root, manifest):
             batch.put_file(root / f"{name}.jsonl", f"{base}/{name}.jsonl")
 
 
-def check_remote(manifest, job_ids=()):
+def check_remote(manifest, job_ids=(), *, resume=None):
     volume = t4b.live.study.sdk().Volume.from_name(t4b.VOLUME)
     if job_ids:
         existing = {Path(entry.path).name for entry in volume.listdir("runs")}
         if collisions := existing.intersection(job_ids):
             raise SchemaError(f"Existing remote outputs for {sorted(collisions)}. Reconcile before restarting.")
-    for name, info in manifest["files"].items():
+    checks = {
+        f"/datasets/{manifest['audit']}/{name}.jsonl": info["sha256"] for name, info in manifest["files"].items()
+    }
+    if resume is not None:
+        directory = "/" + resume["checkpoint"]
+        files = {Path(entry.path).name for entry in volume.listdir(directory) if entry.size}
+        required = {
+            "trainer_state.json",
+            "adapter_config.json",
+            "adapter_model.safetensors",
+            "optimizer.pt",
+            "scheduler.pt",
+            "rng_state.pth",
+        }
+        if not required <= files:
+            raise SchemaError("Incomplete A1 checkpoint")
+        state = json.loads(b"".join(volume.read_file(f"{directory}/trainer_state.json")))
+        if state["global_step"] != resume["step"]:
+            raise SchemaError("A1 checkpoint step changed")
+        checks[f"{directory}/adapter_model.safetensors"] = resume["sha256"]
+    for path, expected in checks.items():
         h = hashlib.sha256()
-        for chunk in volume.read_file(f"/datasets/{manifest['audit']}/{name}.jsonl"):
+        for chunk in volume.read_file(path):
             h.update(chunk)
-        if h.hexdigest() != info["sha256"]:
-            raise SchemaError("Staged dataset changed")
+        if h.hexdigest() != expected:
+            raise SchemaError(f"Staged dataset changed or checkpoint mismatch at {path}")
 
 
 def main():
@@ -238,6 +299,9 @@ def main():
     parser.add_argument("root", nargs="?", type=Path)
     parser.add_argument("--name")
     parser.add_argument("--arms", nargs="+", choices=ARMS, default=list(ARMS))
+    parser.add_argument(
+        "--resume-a1", type=Path, help="Verified prior A1 run directory. Train one full additional pass."
+    )
     parser.add_argument("--minutes", type=int, default=30)
     parser.add_argument("--remaining-usd", type=float)
     parser.add_argument("--slots", type=int, default=1, help="Confirmed free H100 slots at launch")
@@ -254,9 +318,12 @@ def main():
         manifest = verify(args.root)
     if len(set(args.arms)) != len(args.arms):
         parser.error("Duplicate arm")
+    if args.resume_a1 and (args.arms != ["a1"] or manifest is None):
+        parser.error("A continuation requires a frozen release and --arms a1")
+    resume = _resume_source(args.resume_a1) if args.resume_a1 else None
     workers, jobs = {}, {}
     for arm in args.arms:
-        workers[arm], jobs[arm] = _prepare(arm, args.name, manifest, args.minutes)
+        workers[arm], jobs[arm] = _prepare(arm, args.name, manifest, args.minutes, resume=resume)
     # The H100 worker's startup_timeout is min(timeout, 1200 seconds).
     reserve = len(jobs) * (args.minutes + min(args.minutes, 20)) * USD_PER_HOUR / 60
     spec = {"release": manifest, "jobs": jobs, "minutes": args.minutes, "reserve_usd": reserve}
@@ -270,14 +337,14 @@ def main():
         parser.error("Review the current plan and provide --execute PLAN_DIGEST")
     if args.action == "stage":
         stage(args.root, manifest)
-        check_remote(manifest)
+        check_remote(manifest, resume=resume)
         emit_final_json({"staged": manifest["audit"]})
         return
     if args.slots < len(jobs):
         parser.error("Confirm one available H100 slot per selected arm with --slots")
     if args.remaining_usd is None or not math.isfinite(args.remaining_usd) or reserve > min(145, args.remaining_usd):
         parser.error("Confirm remaining shared budget after all reservations")
-    check_remote(manifest, [job.job_id for job in workers.values()])
+    check_remote(manifest, [job.job_id for job in workers.values()], resume=resume)
     run = args.root / args.name
     run.mkdir(mode=0o700, exist_ok=False)
     atomic_write_json(run / "intent.json", spec)

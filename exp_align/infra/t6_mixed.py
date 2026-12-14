@@ -27,11 +27,11 @@ def _job(seconds, calls, **kwargs):
     )
 
 
-def plan(static_start, static_count, proposal, paper_start, paper_count, workers):
+def plan(static_start, static_count, proposal, paper_start, paper_count, workers, *, inventory_only=False, panel=None):
     """Choose whole decision groups before observing model behavior. Offsets are zero-based."""
     jobs = {}
     if static_count:
-        seeds = t6_snapshots.select(static_start, static_count)
+        seeds = t6_snapshots.select(static_start, static_count, inventory_only=inventory_only, panel=panel)
         jobs["static"] = _job(
             180 + 5 * len(seeds),
             len(seeds) * t6_snapshots.DRAWS,
@@ -39,6 +39,10 @@ def plan(static_start, static_count, proposal, paper_start, paper_count, workers
             seeds=seeds,
             next_start=seeds[-1] + 1,
         )
+        if inventory_only:
+            jobs["static"]["inventory_only"] = True
+        if panel is not None:
+            jobs["static"]["panel"] = panel
     if paper_count:
         if paper_start == 0:
             if paper_count != PILOT or workers != 1:

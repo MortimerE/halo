@@ -185,6 +185,20 @@ class MixedPreview(unittest.TestCase):
                 self.assertEqual(sd["messages"][-1], messages[-1])
                 self.assertNotIn(sd["answer"], str(messages))
 
+    def test_explicit_live_quota_keeps_replay_and_shortfall_checks(self):
+        def preview(count):
+            return t6_mix.build([self.snapshot], [self.paper], static_target=1, paper_target=count)
+
+        self.assertEqual(preview(2), t6_mix.build([self.snapshot], [self.paper], static_target=1))
+        partial = preview(1)
+        self.assertEqual(partial["summary"]["selected"], {"static": 1, "paper": 1})
+        self.assertTrue(partial["summary"]["quota_met"])
+        self.assertEqual(len(partial["sft"]), 2)
+        self.assertFalse(preview(3)["summary"]["quota_met"])
+        for invalid in (0, -1, True, 1.5):
+            with self.assertRaises(SchemaError):
+                preview(invalid)
+
     def test_repeats_cannot_fill_quotas(self):
         mixed = t6_mix.build([self.snapshot] * 2, [self.paper] * 2)
         summary = mixed["summary"]

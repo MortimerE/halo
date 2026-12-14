@@ -1,4 +1,4 @@
-"""Replay reviewed T6 evidence and preview distinct decisions in a fixed 1:2 mix.
+"""Replay reviewed T6 evidence and preview distinct decisions in a 1:2 mix by default.
 
 The preview is private. Even a full quota grants no training or publication authority.
 """
@@ -36,7 +36,7 @@ def _jsonl(path):
                 yield json.loads(line)
 
 
-def _snapshot(run, terminal):
+def _snapshot(run, terminal=None):
     replay = qwen_review.replay(run)
     if (
         replay["stage"] != "train"
@@ -48,6 +48,8 @@ def _snapshot(run, terminal):
     if any(s in qwen_mining._reserved(s // 1000 * 1000) for s in replay["seeds"]):
         raise SchemaError("Snapshot cohort contains reserved roots")
     t6_snapshots.check_selection(replay)
+    if terminal is None:
+        terminal = t6_static.training_path(run)
     review = json.loads((run / "review.json").read_text())
     if review.get("verified") is not True or any(
         review.get(k) != replay[k] for k in ("stage", "model", "revision", "seeds", "job_id", "prompt_version")
@@ -221,16 +223,22 @@ def _coverage(items):
     return counts
 
 
-def build(snapshots, papers, *, static_target=STATIC_TARGET):
+def build(snapshots, papers, *, static_target=STATIC_TARGET, paper_target=None):
     """Return a quarantined preview. A short source cannot borrow the other source's surplus."""
     if type(static_target) is not int or static_target < 1:
         raise SchemaError("Expected a positive snapshot quota")
-    targets = {"static": static_target, "paper": 2 * static_target}
+    if paper_target is None:
+        paper_target = 2 * static_target
+    if type(paper_target) is not int or paper_target < 1:
+        raise SchemaError("Expected a positive PaperMC quota")
+    targets = {"static": static_target, "paper": paper_target}
     sources, roots = {}, {k: set() for k in targets}
     by_prompt = defaultdict(list)
     models = set()
     for loader, pairs in ((_snapshot, snapshots), (_paper, papers)):
         for pair in pairs:
+            if loader is _snapshot and len(pair) not in (1, 2):
+                raise SchemaError("Expected --snapshot RUN [TERMINAL_JSON]")
             origin, items = loader(*pair)
             source = origin["source"]
             models.add((origin["model"], origin["revision"]))
@@ -305,14 +313,24 @@ def build(snapshots, papers, *, static_target=STATIC_TARGET):
     }
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def add_source_arguments(parser):
     parser.add_argument(
-        "--snapshot", nargs=2, type=Path, metavar=("RUN", "TERMINAL_JSON"), action="append", default=[]
+        "--snapshot",
+        nargs="+",
+        type=Path,
+        metavar="PATH",
+        action="append",
+        default=[],
+        help="RUN [TERMINAL_JSON]. Defaults to replayed v2 verdicts. Repeat for each run.",
     )
     parser.add_argument(
         "--paper", nargs=2, type=Path, metavar=("EVIDENCE_JSON", "REVIEW_JSON"), action="append", default=[]
     )
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_source_arguments(parser)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
