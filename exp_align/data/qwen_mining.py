@@ -49,6 +49,7 @@ T5C_STUDY: Final = "train-four-plus-two-v1"
 T5C_COUNT: Final = 100
 MAX_CHILDREN: Final = 2
 TOKEN_LIMIT: Final = 8192
+COUNT_SELECTION: Final = "t6-counts-v1"
 T5C_TOKENS: Final = T5C_COUNT * (6 + MAX_CHILDREN) * TOKEN_LIMIT
 
 
@@ -71,7 +72,12 @@ def check_budget(stage: str, provider: str, cap: float, remaining: float) -> Non
 
 
 def check_template(messages: list[Msg], rendered: str, *, preset: str = "qwen3-4b", thinking: bool = False) -> None:
-    expected = "".join(f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages)
+    # The pinned 3.5 Jinja applies |trim to each message, including previous actions.
+    # Still compare every interior byte, role, boundary and generation suffix.
+    expected = "".join(
+        f"<|im_start|>{m['role']}\n{m['content'].strip() if preset == 'qwen35-4b' else m['content']}<|im_end|>\n"
+        for m in messages
+    )
     suffix = MODEL_PRESETS[preset].assistant_message_template
     if thinking:
         if preset != "qwen35-4b":
@@ -120,14 +126,17 @@ def _hosted(args: argparse.Namespace) -> collect.ProviderSpec:
 class QwenTransport:
     """Check the pinned tokenizer and batch local GPU requests."""
 
-    def __init__(self, *, seed: int = 42):
+    def __init__(self, *, seed: int = 42, predictor=None):
+        self.queue: list[tuple[dict, Future]] = []
+        self.lock = threading.Lock()
+        self.generation = threading.Lock()
+        self.predictor = predictor
+        if predictor is not None:
+            return
         if run_eval.AutoTokenizer is None:
             raise SchemaError("Use the Halo image or a compatible Transformers, PyTorch and PEFT environment")
         self.tokenizer = run_eval.AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
         self.tokenizer.padding_side = "left"
-        self.queue: list[tuple[dict, Future]] = []
-        self.lock = threading.Lock()
-        self.generation = threading.Lock()
         run_eval.torch.manual_seed(seed)
         self.model = run_eval._load_model_for_eval(
             MODEL,
@@ -146,6 +155,18 @@ class QwenTransport:
             if not wave:
                 return
             try:
+                if self.predictor is not None:
+                    if any(
+                        b["temperature"] != self.predictor.temperature or b["model"] != self.predictor.profile.model
+                        for b, _ in wave
+                    ):
+                        raise SchemaError("Wrong filtered snapshot model or sampler")
+                    responses = self.predictor("typed", [b["messages"] for b, _ in wave])
+                    for (body, future), (text, nin, nout, reasoning, unclosed, _) in zip(wave, responses, strict=True):
+                        if reasoning or unclosed or nout >= body["max_tokens"]:
+                            raise SchemaError("Unfinished typed snapshot response")
+                        future.set_result((text, nout, nin))
+                    return
                 items = [
                     run_eval.EvalItem(str(i), "mine", 42, "mine", body["messages"], body["max_tokens"], None)
                     for i, (body, _) in enumerate(wave)
@@ -184,7 +205,7 @@ class QwenTransport:
         text, n, length = future.result()
         return 200, json.dumps(
             {
-                "model": MODEL,
+                "model": self.predictor.profile.model if self.predictor is not None else MODEL,
                 "choices": [{"message": {"content": text}}],
                 "usage": {"prompt_tokens": length, "completion_tokens": n + int(n < body["max_tokens"])},
             }
@@ -329,6 +350,8 @@ def _sampling_plan(args: argparse.Namespace) -> tuple[list[int], float]:
     review = json.loads(args.pilot_json if args.stage == "train" and args.pilot_json else args.review.read_text())
     if args.stage == "train":
         return train_seeds(review, args.reviewed_pilot, args.seed_start, args.episodes), review["temperature"]
+    if review.get("selection") == COUNT_SELECTION:
+        raise SchemaError("Use the T6 mixed preview for fixed-winner explanations, not legacy hint actions")
     if review["model"] != MODEL or review["revision"] != REVISION or not review["verified"]:
         raise SchemaError("Missing verified Qwen results at the pinned revision")
     if (

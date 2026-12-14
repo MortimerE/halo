@@ -20,6 +20,7 @@ from exp_align.data import export_and_validate as export  # noqa: E402
 from exp_align.data.collect import COMPLETION_VERSION, MINING_PROMPT_VERSION, score_cohort_decision  # noqa: E402
 from exp_align.data.eligibility import analyze_yield  # noqa: E402
 from exp_align.data.qwen_mining import (  # noqa: E402
+    COUNT_SELECTION,
     DEFAULT_TEMPERATURE,
     MATCH,
     MODEL,
@@ -44,6 +45,7 @@ from exp_align.environments.minecraft.scenarios import (  # noqa: E402
     split_of,
 )
 from exp_align.schemas import (  # noqa: E402
+    MODEL_PRESETS,
     ROUTINE,
     EpisodeRecord,
     SchemaError,
@@ -67,6 +69,12 @@ def replay(run: Path, *, diagnostic: bool = False) -> dict[str, Any]:
     )
     temperature = checked_temperature(cohort.get("temperature"))
     completion = cohort.get("completion_version")
+    identity = MODEL, REVISION
+    if receipt.get("selection") is not None:
+        if stage != "train" or receipt["selection"] != COUNT_SELECTION or provider != "modal":
+            raise SchemaError("Unknown filtered train cohort")
+        preset = MODEL_PRESETS["qwen35-4b"]
+        identity = preset.hub_id, preset.revision
     if completion != COMPLETION_VERSION and not (historical and completion is None):
         raise SchemaError("Missing or changed terminal scoring contract")
     if (
@@ -93,7 +101,7 @@ def replay(run: Path, *, diagnostic: bool = False) -> dict[str, Any]:
         or receipt.get("prompt_version") != version
         or (version != "mining-v4" and checked_temperature(receipt.get("temperature")) != temperature)
         or any(cohort[k] != receipt[k] for k in ("seeds", "provider", "model", "revision"))
-        or (provider != "mistral" and (receipt["model"] != MODEL or receipt["revision"] != REVISION))
+        or (provider != "mistral" and (receipt["model"], receipt["revision"]) != identity)
     ):
         raise SchemaError("Unexpected cohort, provider, revision, split or incomplete run")
     expected = set(seeds)
@@ -352,12 +360,22 @@ def return_sweep(rewards: dict[str, list[float]], counts: dict[str, int], legal_
 
 
 def review(
-    run: Path, *, gpu_cost: float | None, billed_seconds: float | None, out: Path | None, parent: Path | None
+    run: Path,
+    *,
+    gpu_cost: float | None,
+    billed_seconds: float | None,
+    out: Path | None,
+    parent: Path | None,
+    terminal_path: Path | None = None,
 ) -> dict:
     result = _checked_run(run)
     stage = result["stage"]
     if out and (stage not in {"train", "t5c", "hints"} or out.exists()):
         raise SchemaError("Use a fresh export directory and a training cohort")
+    if stage == "train" and terminal_path is None:
+        raise SchemaError("T6 train review requires --terminal-verdicts from the task verifier")
+    if stage != "train" and terminal_path is not None:
+        raise SchemaError("Only the train stage accepts terminal verdicts. Keep diagnostic controls separate")
     if result["provider"] == "modal" and not all(n and math.isfinite(n) and n > 0 for n in (gpu_cost, billed_seconds)):
         raise SchemaError("Provide actual GPU cost and billed seconds including restarts")
     scored, grade_cost = verify_grading(run)
@@ -366,6 +384,8 @@ def review(
         "scoring_config": CONFIG,
         "scored_path": scored,
         "verified_only": True,
+        "legacy_control": stage != "train",
+        "terminal_path": terminal_path,
         "include_singletons": stage != "hints",
     }
     audit = export.export_datasets(**inputs, out_dir=run, audit_only=True)
@@ -414,10 +434,14 @@ def review(
             "transfers",
         )
     }
+    if result.get("selection") == COUNT_SELECTION:
+        summary["selection"] = COUNT_SELECTION
     if stage == "t5c":
         summary["continuations"] = result["continuations"]
     summary.update(
         verified=verified,
+        reward_mode=audit["reward_mode"],
+        terminal_verdicts=audit["terminal_verdicts"],
         verified_successes=counts,
         return_sweep=return_sweep(result["grounded_returns"], counts, audit["legal_counts"]),
         coverage=coverage,
@@ -443,6 +467,8 @@ def review(
         if stage == "hints":
             if not parent or (source := _checked_run(parent))["stage"] not in {"train", "t5c"}:
                 raise SchemaError("Supply the original Qwen training cohort")
+            if source.get("selection") == COUNT_SELECTION:
+                raise SchemaError("Filtered T6b answers require separate review. Never export them as legacy hints")
             inputs.update(
                 raw_path=parent / "raw_episodes.jsonl", scored_path=verify_grading(parent)[0], include_singletons=True
             )
@@ -474,8 +500,11 @@ def main() -> int:
     parser.add_argument("--gpu-cost-usd", type=float)
     parser.add_argument("--billed-seconds", type=float)
     parser.add_argument("--export-dir", type=Path)
+    parser.add_argument("--terminal-verdicts", type=Path, help=export.TERMINAL_HELP)
     parser.add_argument("--qwen-run", type=Path)
     args = parser.parse_args()
+    if args.terminal_verdicts and args.action != "review":
+        raise SchemaError("--terminal-verdicts is for review only")
     if args.action == "diagnose":
         emit_final_json(diagnose(args.run, args.baseline))
         return 0
@@ -484,7 +513,10 @@ def main() -> int:
     if args.action == "groups":
         receipt = _checked_run(args.run)
         groups = export.build_groups(
-            args.run / "raw_episodes.jsonl", args.run / "groups.jsonl", include_singletons=receipt["stage"] != "hints"
+            args.run / "raw_episodes.jsonl",
+            args.run / "groups.jsonl",
+            include_singletons=receipt["stage"] != "hints",
+            require_local_win=receipt["stage"] != "train",
         )
         metrics = (
             "attempts",
@@ -503,6 +535,7 @@ def main() -> int:
         billed_seconds=args.billed_seconds,
         out=args.export_dir,
         parent=args.qwen_run,
+        terminal_path=args.terminal_verdicts,
     )
     emit_final_json(summary)
     return 0 if summary["verified"] else 3

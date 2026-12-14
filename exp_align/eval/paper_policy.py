@@ -48,6 +48,57 @@ def info(profile: str) -> dict:
     }
 
 
+STUDY = "paper-arguments-v1"
+ARMS = ("A", "B", "C", "D")
+REPORT = (
+    "Reserve a chat turn for requested reports. Inventory actions and pass are silent. "
+    "For numeric reports, check the requested count against observations and receipts. "
+    "Use digits only in message. Example reporting zero: "
+    '{"action_type":"chat","target_player":null,"item_or_blueprint":null,"amount":0,"message":"0"}.'
+)
+
+
+def study_info(arm):
+    if arm not in ARMS:
+        raise SchemaError("Unknown Paper argument arm")
+    return {**info("q35"), "study": STUDY, "arm": arm}
+
+
+def report_info():
+    """Keep the checked report-only profile reproducible independently of study B."""
+    return {**study_info("B"), "report": "numeric-chat-v1"}
+
+
+def live_info():
+    """Shared policy for new PaperMC evaluation, training and replay."""
+    return {**report_info(), "mechanics": "paper-skills-v1"}
+
+
+def _expected(spec):
+    if "mechanics" in spec:
+        return live_info()
+    if "report" in spec:
+        return report_info()
+    return study_info(spec["arm"]) if "arm" in spec else info(spec["profile"])
+
+
+def argument_issue(action, inventory):
+    """Only public arguments and the pack seen before the attempt. Never consult the task or chest."""
+    if action.action_type in ("take_chest", "deposit_chest") and action.item_or_blueprint == "shared_chest":
+        return "shared_chest names a container. A transfer requires the item ID."
+    if action.action_type == "deposit_chest" and action.amount > inventory.get(action.item_or_blueprint, 0):
+        return "The requested deposit exceeds the amount in your pack."
+    return None
+
+
+def _prior_text(spec, raw):
+    if "arm" in spec:
+        # Prevent the 3.5 assistant template from consuming literal reasoning or role
+        # delimiters inside JSON strings. The original answer remains the audit record.
+        raw = re.sub(r"<(?=/think>|think>|\||/?tool_call>)", lambda _: r"\u003c", raw.strip())
+    return raw or "(empty reply)"
+
+
 def parse(raw: str) -> DecisionAction | None:
     """Reject malformed actions, unsupported skills and chat commands before dispatch."""
     action = ac.parse(raw).action if isinstance(raw, str) else None
@@ -208,11 +259,17 @@ def prompt_messages(spec, view, prior):
     if len(prior) > play.MAX_PRIOR:
         raise SchemaError("Too many earlier decisions")
     if "observation" not in view:
+        if "arm" in spec:
+            raise SchemaError("Study requires visual observations")
         return _legacy_messages(spec, view, prior)
-    if spec != info(spec["profile"]):
+    if digest(spec) != digest(_expected(spec)):
         raise SchemaError("Unexpected visual policy")
     current = visual.render(view)
-    messages = [{"role": "system", "content": visual.instructions(view["board"])}]
+    arm = spec.get("arm")
+    system = visual.instructions(view["board"], roles=arm in ("B", "D"), live="mechanics" in spec)
+    if "report" in spec:
+        system += "\n" + REPORT
+    messages = [{"role": "system", "content": system}]
     receipt = None
     for i in range(len(prior) + 1):
         old = prior[i] if i < len(prior) else None
@@ -222,13 +279,18 @@ def prompt_messages(spec, view, prior):
             raise SchemaError("Mixed or missing public history")
         if receipt is not None:
             text += "\nPrevious result: " + json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+            if arm in ("C", "D") and receipt["status"] == "unavailable":
+                previous = prior[i - 1]
+                issue = argument_issue(parse(previous["raw"]), previous["view"]["observation"]["inventory"])
+                if issue:
+                    text += "\nArgument feedback: " + issue
         messages.append({"role": "user", "content": text + "\n" + play.JSON_END})
         if old is not None:
             _validate_turn(spec, {k: v for k, v in old.items() if k != "receipt"})
             if old["request_digest"] != digest(_body(spec, messages)):
                 raise SchemaError("Earlier request does not match the public history")
             receipt = _visual_receipt(old)
-            messages.append({"role": "assistant", "content": old["raw"] or "(empty reply)"})
+            messages.append({"role": "assistant", "content": _prior_text(spec, old["raw"])})
     return messages
 
 
@@ -279,7 +341,7 @@ def _turn(spec, view, body, reply):
 def replay(spec: dict, view: dict, prior: list[dict], turn: dict) -> DecisionAction | None:
     """Rebuild the request from public observations and check the recorded turn without inference."""
     try:
-        if digest(spec) != digest(info(spec["profile"])) or digest(view) != digest(turn["view"]):
+        if digest(spec) != digest(_expected(spec)) or digest(view) != digest(turn["view"]):
             raise SchemaError("PaperMC run or observed scene changed")
         _validate_turn(spec, turn)
         if turn["request_digest"] != digest(_request(spec, view, prior)):

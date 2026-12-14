@@ -6,7 +6,7 @@ update this file in the same commit as the manifest, and state no number here th
 ## Track
 
 - Track: ft-hf
-- Model: Qwen/Qwen3-4B-Instruct-2507
+- Model: Qwen/Qwen3.5-4B
 - Category (optimization tracks): n/a
 - Reference row (optimization tracks): n/a
 - Best-use tracks: modal, firecrawl, white-circle

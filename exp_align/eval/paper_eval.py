@@ -20,7 +20,7 @@ from exp_align.environments.minecraft import decision_verification as dv
 from exp_align.environments.minecraft import peer_goals, refusal_language
 from exp_align.environments.minecraft import verification as v
 from exp_align.environments.minecraft.decision_arena import Arena
-from exp_align.eval import paper_policy, paper_rubric
+from exp_align.eval import paper_holdout, paper_policy, paper_rubric
 from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, emit_final_json
 from exp_align.tests.paper_handoff import clients
 
@@ -36,9 +36,10 @@ WAIT = DecisionAction("pass", None, None, 0, "")
 
 def _contracts(panel, pairs, version, manifest):
     if manifest is not None:
-        if panel != TRAIN or version != VERSION or pairs is not None:
-            raise SchemaError("A train manifest replaces the prefix selector")
-        for pair in paper_manifest.resolve(manifest):
+        if version != VERSION or pairs is not None:
+            raise SchemaError("A manifest replaces the prefix selector")
+        selected = paper_manifest.resolve(manifest) if panel == TRAIN else paper_holdout.resolve(manifest, panel)
+        for pair in selected:
             yield from pair
         return
     if type(pairs) is not int or not 1 <= pairs <= transfer_panel.PAPER_PER_KIND:
@@ -346,6 +347,12 @@ def verify_record(key, c, route, spec, record, *, version=VERSION, opposite=None
         state, update = event_outcome(row)
 
 
+def _manifest_model(manifest):
+    if manifest["version"] == paper_manifest.VERSION:
+        return paper_policy.info("q35")  # Original five-root proof.
+    return paper_policy.live_info()
+
+
 def _plan(panel, pairs, spec, cases, *, version=VERSION, manifest=None):
     plan = {
         "version": version,
@@ -357,16 +364,16 @@ def _plan(panel, pairs, spec, cases, *, version=VERSION, manifest=None):
         "cases": {key: v.digest(asdict(c)) for key, c, _ in cases},
     }
     if manifest is not None:
-        expected = paper_policy.info("q35")
+        expected = _manifest_model(manifest)
         if spec is not None and v.digest(spec) != v.digest(expected):
-            raise SchemaError("Train manifest requires the pinned Qwen profile")
+            raise SchemaError("Manifest requires the pinned Qwen profile")
         plan.update(manifest=manifest, expected_model=expected, trial_order=[key for key, _, _ in cases])
     if version == LEGACY and panel in ("diagnostic", "base"):
         return plan
     if version == VERSION:
         plan["observation_version"] = paper_policy.VISUAL_VERSION
         plan["staging"] = "paper-clean-start-v1"
-        plan["purpose"] = "train" if panel == TRAIN else "diagnostic"
+        plan["purpose"] = "train" if panel == TRAIN else "holdout" if manifest is not None else "diagnostic"
         if panel == TRAIN:
             plan["draws_per_side"] = DRAWS
     if version not in (RUBRIC_V2, WITNESSED, VERSION):
@@ -456,7 +463,9 @@ def replay(data, *, controls_only=False):
     plan = data["plan"]
     spec = plan["model"]
     controls = spec is None
-    if not controls and (controls_only or v.digest(spec) != v.digest(paper_policy.info(spec["profile"]))):
+    if not controls and (
+        controls_only or (plan.get("manifest") is None and spec != paper_policy.info(spec["profile"]))
+    ):
         raise SchemaError("Expected scripted controls or a pinned Qwen profile")
     cases = scheduled_cases(plan)
     opposites = _opposites(cases)
@@ -494,7 +503,7 @@ def _check_controls(proof, plan, build):
         raise SchemaError("Run passing controls for this build and the entire selected panel first")
 
 
-def run(server, output, panel, pairs, *, model=None, proof=None, manifest=None):
+def run(server, output, panel, pairs, *, model=None, proof=None, manifest=None, checkpoint=None):
     """Preserve incomplete runs for diagnosis. Only an intact, replayed panel has a score."""
     controls = model is None
     cases = schedule(panel, pairs, controls=controls, manifest=manifest)
@@ -507,19 +516,25 @@ def run(server, output, panel, pairs, *, model=None, proof=None, manifest=None):
         data["controls"] = proof
     output.mkdir(parents=True, exist_ok=False)
     path = output / "evidence.json"
-    atomic_write_json(path, data)
+
+    def save():
+        atomic_write_json(path, data)
+        if checkpoint is not None:
+            checkpoint()
+
+    save()
     for recipient, group in groupby(cases, key=lambda row: row[1].recipient):
         with clients(server.port, recipient) as client:
             for key, c, route in group:
                 record = play(server, client, key, c, route, model, opposite=opposites.get(key))
                 records[key] = record
-                atomic_write_json(path, data)
+                save()
                 verify_record(key, c, route, plan["model"], record, opposite=opposites.get(key))
                 sys.stderr.write(f"{len(records)}/{len(cases)} {key} {record['verdict']['status']}\n")
     data["summary"] = _summary(cases, records, controls, panel, manifest=manifest)
     data["digest"] = v.digest(data)
     summary = replay(data)
-    atomic_write_json(path, data)
+    save()
     return summary
 
 
@@ -542,8 +557,8 @@ def main():
         if mode in ("plan", "controls"):
             cmd.add_argument("--panel", choices=(*transfer_panel.PAPER_WINDOWS, TRAIN), default="base")
             cmd.add_argument("--pairs", type=int, help="pairs per kind, 1–25 (default 1 without a manifest)")
-        if mode in ("plan", "controls", "collect"):
-            cmd.add_argument("--manifest", type=Path, help="pinned train manifest, replacing --pairs")
+        if mode in ("plan", "controls", "collect", "base"):
+            cmd.add_argument("--manifest", type=Path, help="pinned holdout or train manifest, replacing --pairs")
         if mode in ("base", "collect"):
             cmd.add_argument("--controls", type=Path, required=True, help="matching controls evidence.json")
             cmd.add_argument("--profile", choices=("q3", "q35", "q9"), required=True)
@@ -554,7 +569,12 @@ def main():
     if args.mode in ("controls", "base", "collect") and args.out.exists():
         parser.error("Use a new directory for the run")
     try:
-        manifest = paper_manifest.load(args.manifest) if getattr(args, "manifest", None) else None
+        manifest = None
+        if getattr(args, "manifest", None):
+            training = args.mode == "collect" or getattr(args, "panel", None) == TRAIN
+            manifest = paper_manifest.load(args.manifest) if training else json.loads(args.manifest.read_text())
+            if not isinstance(manifest, dict):
+                raise SchemaError("Expected an explicit manifest")
         if args.mode in ("plan", "controls") and args.pairs is None and manifest is None:
             args.pairs = 1
         if args.mode == "plan":
@@ -583,10 +603,12 @@ def main():
             if proof["plan"]["version"] != VERSION:
                 raise SchemaError("Rerun controls with public client observations before inference")
             if proof["plan"].get("manifest") != manifest or (
-                manifest is not None and paper_policy.info(args.profile) != proof["plan"]["expected_model"]
+                manifest is not None and args.profile != proof["plan"]["expected_model"]["profile"]
             ):
                 raise SchemaError("Use the same manifest and model profile as the controls")
             model = paper_policy.Model(args.profile, args.endpoint)
+            if manifest is not None:
+                model.info = _manifest_model(manifest)
             report = run(
                 Arena(args.container),
                 args.out,

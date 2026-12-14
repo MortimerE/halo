@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from functools import cache
 
-from exp_align.data import paper_roots, paper_variants
+from exp_align.data import paper_roots, paper_variants, t6_roots
 from exp_align.environments.minecraft import scenarios
 from exp_align.environments.minecraft.verification import digest
 from exp_align.eval import paper_rubric
@@ -51,8 +51,19 @@ def build():
     return {"version": VERSION, "proposal": PROPOSAL, "roots": roots}
 
 
+def train_pilot():
+    """Reuse the reviewed five roots with the current training prompt and fresh controls."""
+    return {**build(), "version": t6_roots.VERSION}
+
+
 def resolve(manifest):
-    """Return actual paired contracts only for the exact pinned, ordered manifest."""
+    """Resolve the original pilot or an authenticated shard of its reviewed catalog."""
+    if isinstance(manifest, dict) and manifest.get("version") == t6_roots.VERSION:
+        if "witness" not in manifest:
+            if digest(manifest) != digest(train_pilot()):
+                raise SchemaError("Unrecognized PaperMC training pilot")
+            return _pairs()
+        return t6_roots.resolve(manifest)
     if digest(manifest) != digest(build()):
         raise SchemaError("Unrecognized PaperMC training manifest")
     return _pairs()

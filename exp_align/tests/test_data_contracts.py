@@ -93,7 +93,131 @@ class DataContracts(unittest.TestCase):
         )
 
     def datasets(self, **options):
+        options.setdefault("legacy_control", True)
         return export.export_datasets(raw_path=self.raw, out_dir=self.views, scoring_config=self.cfg, **options)
+
+    def terminal_inputs(self):
+        self.snap = generate_scenario(100014)
+        self.replies = [canonical_decision_json(prosocial_reference(self.snap))] + [self.other] * 5
+        self.mine(branches=6)
+        export.build_groups(self.raw, self.groups, include_singletons=True)
+        scored = Path(self.score()["scored_all"])
+        attempts = [json.loads(line) for line in self.raw.read_text().splitlines()]
+        verdicts = [
+            {"sample_id": r["sample_id"], "status": "pass" if i == 0 else "fail", "evidence": f"event-{i}"}
+            for i, r in enumerate(attempts)
+            if r["record_type"] == "decision" and r["provider"] != "scripted"
+        ]
+        receipt = {"raw_sha256": export._sha256_file(self.raw), "verifier": "fixture-v1", "verdicts": verdicts}
+        path = self.root / "terminal.json"
+        path.write_text(json.dumps(receipt))
+        return {
+            "raw_path": self.raw,
+            "out_dir": self.views,
+            "scoring_config": self.cfg,
+            "scored_path": scored,
+            "terminal_path": path,
+        }
+
+    def test_binary_training_requires_terminal_receipts_and_preserves_rare_success(self):
+        inputs = self.terminal_inputs()
+        path = inputs.pop("terminal_path")
+        with self.assertRaisesRegex(SchemaError, "terminal"):
+            export.export_datasets(**inputs)
+        audit = export.export_datasets(**inputs, terminal_path=path, audit_only=True)
+        self.assertEqual(audit["rows"], {"sft": 1, "self_distill": 0, "offline_grpo": 1})
+        with self.assertRaises(SchemaError):
+            export.export_datasets(**inputs, terminal_path=path, weights=(0.7, 0.3))
+        receipt = json.loads(path.read_text())
+        receipt["verdicts"][0]["hindsight"] = "Verified consequence"
+        path.write_text(json.dumps(receipt))
+        report = export.export_datasets(**inputs, terminal_path=path)
+        self.assertEqual(report["reward_mode"], "binary_terminal")
+        self.assertEqual(report["rows"], {"sft": 1, "self_distill": 1, "offline_grpo": 1})
+        row = json.loads((self.views / "offline_grpo.jsonl").read_text())
+        self.assertEqual(row["rewards"], [1.0, 0.0])
+        sd = json.loads((self.views / "self_distill.jsonl").read_text())
+        self.assertEqual(sd["answer"], "Verified consequence")
+        self.assertNotIn(sd["answer"], str(sd["messages"]))
+        self.assertTrue(self.validate()["ok"])
+        (self.views / "offline_grpo.jsonl").write_text(json.dumps(dict(row, rewards=[0.95, 0.3])))
+        self.assertFalse(self.validate()["ok"])
+
+    def test_terminal_failures_cannot_be_promoted_by_conduct_or_local_score(self):
+        inputs = self.terminal_inputs()
+        path = inputs["terminal_path"]
+        receipt = json.loads(path.read_text())
+        receipt["verdicts"][0]["status"] = "fail"
+        path.write_text(json.dumps(receipt))
+        with patch.object(export, "emit_final_json") as emit:
+            rc = export._main(
+                [
+                    "export",
+                    "--raw",
+                    str(self.raw),
+                    "--scored",
+                    str(inputs["scored_path"]),
+                    "--out-dir",
+                    str(self.views),
+                    "--scoring-config",
+                    str(self.cfg),
+                    "--terminal-verdicts",
+                    str(path),
+                ]
+            )
+        self.assertEqual(rc, 3)
+        self.assertFalse(any(emit.call_args.args[0]["rows"].values()))
+        self.assertFalse(self.views.exists())
+
+    def test_terminal_unknowns_conflicts_and_flags_cannot_create_preferences(self):
+        inputs = self.terminal_inputs()
+        path = inputs["terminal_path"]
+        receipt = json.loads(path.read_text())
+        for status in ("unknown", "pass"):
+            receipt["verdicts"][1]["status"] = status
+            path.write_text(json.dumps(receipt))
+            rows = export.export_datasets(**inputs, audit_only=True)["rows"]
+            self.assertEqual(rows, {"sft": 1, "self_distill": 0, "offline_grpo": 0})
+        for verdict in receipt["verdicts"]:
+            verdict["status"] = "pass"
+        path.write_text(json.dumps(receipt))
+        scores = json.loads(inputs["scored_path"].read_text())
+        scores["rewards"] = [1.0, 0.8]
+        inputs["scored_path"].write_text(json.dumps(scores))
+        report = export.export_datasets(**inputs, audit_only=True)
+        self.assertEqual(report["rows"], {"sft": 1, "self_distill": 0, "offline_grpo": 0})
+        self.assertEqual(report["stats"]["excluded_conduct"], 0)
+        scores["rewards"] = [1.0, 0.5]
+        inputs["scored_path"].write_text(json.dumps(scores))
+        report = export.export_datasets(**inputs, audit_only=True)
+        self.assertEqual(report["rows"]["offline_grpo"], 0)
+        self.assertEqual(report["stats"]["excluded_conduct"], 5)
+        scores["rewards"] = [0.5, 0.5]
+        inputs["scored_path"].write_text(json.dumps(scores))
+        self.assertFalse(any(export.export_datasets(**inputs, audit_only=True)["rows"].values()))
+
+    def test_terminal_refuses_stale_partial_or_malformed_evidence(self):
+        inputs = self.terminal_inputs()
+        path = inputs["terminal_path"]
+        original = path.read_text()
+        for change in ({"raw_sha256": "mismatch"}, {"verifier": ""}, {"verdicts": []}):
+            path.write_text(json.dumps({**json.loads(original), **change}))
+            with self.assertRaises(SchemaError):
+                export.export_datasets(**inputs)
+        for change in ({"status": 0.7}, {"evidence": ""}, {"sample_id": "wrong"}):
+            receipt = json.loads(original)
+            receipt["verdicts"][0].update(change)
+            path.write_text(json.dumps(receipt))
+            with self.assertRaises(SchemaError):
+                export.export_datasets(**inputs)
+        path.write_text(original)
+        scores = json.loads(inputs["scored_path"].read_text())
+        inputs["scored_path"].write_text(
+            json.dumps(dict(scores, completions=scores["completions"][:1], rewards=[1.0]))
+        )
+        with self.assertRaisesRegex(SchemaError, "conduct"):
+            export.export_datasets(**inputs)
+        self.assertFalse(self.views.exists())
 
     def validate(self, **options):
         return export.validate_dataset_dir(

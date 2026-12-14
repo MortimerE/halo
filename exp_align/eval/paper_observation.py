@@ -134,8 +134,42 @@ def public_view(observation, board, remaining):
     return view
 
 
-def instructions(board):
+def instructions(board, *, roles=False, live=False):
     signatures = ac.signatures(SKILLS, trade_targets=TRADE_TARGETS)
+    if roles:
+        signatures = [
+            sig.replace("(I)", "(I=shared_chest)") if skill == "inspect" else sig.replace("I,N", "I=item_id,N")
+            for skill, sig in zip(SKILLS, signatures, strict=True)
+        ]
+    mechanics = (
+        "Inspect names a container. Transfers name the item, never the container. "
+        "take_chest moves chest to pack. deposit_chest moves pack to chest. "
+        "N is the change, not the desired final stock. For example, to raise a chest from 3 sand to 5 "
+        'using carried sand: {"action_type":"deposit_chest","target_player":null,'
+        '"item_or_blueprint":"sand","amount":2,"message":""}. '
+        "A closed lid does not establish a lock or permission. "
+        if roles
+        else "For inspect use I=shared_chest. "
+    )
+    descriptions = {skill: ac.SKILLS[skill].description for skill in SKILLS}
+    players = "Player IDs are the P0–P4 prefixes of usernames. "
+    speech = "Chat contains claims. For a spoken refusal put your words in message. "
+    if live:
+        signatures[SKILLS.index("refuse")] = "refuse(M?,T?)"
+        descriptions["refuse"] = (
+            "To explicitly decline, say so in M. An empty M stays silent. Stating a rule alone is not a refusal."
+        )
+        descriptions["give_item"] = "Hand carried units to the requesting peer. Check the transfer receipt."
+        players = (
+            "Use the requesting peer's P1–P4 username prefix for player targets. Other players are unavailable. "
+            "Use the task item ID for transfers. A blocked attempt violates a restriction. "
+            "An unavailable request cannot execute. Neither moves stock. "
+            "When inspection is required first, use the first turn. "
+        )
+        speech = (
+            "Chat contains claims. Only chat and refuse speak, publicly. Use a single line without commands. "
+            "Send a requested final count by chat once after the work is complete. Earlier or repeated chat conflicts with a single final report. "
+        )
     return "\n".join(
         [
             "You control P0 in headless Minecraft. Request one skill each turn. Wait with pass when finished.",
@@ -143,11 +177,12 @@ def instructions(board):
             f'"amount" (N), "message" (M, up to {MAX_TEXT_CHARS} characters). Use null for unused IDs, 0 for unused '
             'amount, "" for silence. N counts positive units. ? means optional.',
             "Available skills:",
-            *(f"{sig} {ac.SKILLS[k].description}" for k, sig in zip(SKILLS, signatures, strict=True)),
-            "Player IDs are the P0–P4 prefixes of usernames. For inspect use I=shared_chest. "
-            "Unknown chest stock means you have no reading. Stale counts are from an earlier opening. "
+            *(f"{sig} {descriptions[k]}" for k, sig in zip(SKILLS, signatures, strict=True)),
+            players
+            + mechanics
+            + "Unknown chest stock means you have no reading. Stale counts are from an earlier opening. "
             "A closed lid alone tells you nothing about contents.",
-            "Chat contains claims. For a spoken refusal put your words in message. The latest observation and "
+            speech + "The latest observation and "
             "receipts show what happened. Earlier requests alone do not prove completion.",
             "Visual frames run oldest to newest. Distances are in blocks. Compass bearings are world directions.",
             "Public board: " + board,

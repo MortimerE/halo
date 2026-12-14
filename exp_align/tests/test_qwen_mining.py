@@ -174,6 +174,13 @@ class QwenMining(unittest.TestCase):
         with self.assertRaises(SchemaError):
             mining.hard_seeds({"200014": 1}, 1)
 
+    def test_train_review_cannot_fall_back_to_snapshot_control(self):
+        with (
+            patch.object(review, "_checked_run", return_value={"stage": "train"}),
+            self.assertRaisesRegex(SchemaError, "terminal-verdicts"),
+        ):
+            review.review(self.root, gpu_cost=None, billed_seconds=None, out=None, parent=None)
+
     def test_verified_selection_and_privileged_text(self):
         raw = self.root / "run/raw_episodes.jsonl"
         scores = self.root / "grades.jsonl"
@@ -190,6 +197,7 @@ class QwenMining(unittest.TestCase):
             "scoring_config": config,
             "out_dir": self.root / "sd",
             "verified_only": True,
+            "legacy_control": True,
         }
         report = export.export_datasets(**args, audit_only=True)
         self.assertEqual(report["verified_successes"], {str(self.seed): 1})

@@ -84,7 +84,7 @@ def prepare_branches(rows: Sequence[EpisodeRecord], max_completion_chars: int) -
     return NodeBranches(candidates, parsed, invalid, dropped_length, unresolved)
 
 
-def terminal_singleton(node: NodeBranches) -> dict | None:
+def terminal_singleton(node: NodeBranches, *, require_local_win: bool = True) -> dict | None:
     """One potential supervised target, with aliases kept for audit, never as alternatives."""
     if len(node.candidates) != 1 or node.dropped_length or node.unresolved:
         return None
@@ -96,7 +96,7 @@ def terminal_singleton(node: NodeBranches) -> dict | None:
         return None
     aliases = [r for r, key, reason in node.parsed if key == canon and not reason]
     attempts = len(node.parsed) + len(node.invalid)
-    if not select_targets([(rec, canon, rec.grounded_reward, False)], attempts).best:
+    if require_local_win and not select_targets([(rec, canon, rec.grounded_reward, False)], attempts).best:
         return None
     return {
         "split": rec.split,
