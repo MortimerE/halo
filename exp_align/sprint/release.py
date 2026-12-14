@@ -10,6 +10,7 @@ from exp_align.data import qwen_mining, t6_mix
 from exp_align.environments.minecraft.verification import digest
 from exp_align.infra import t4b
 from exp_align.schemas import OfflineGrpoRow, SchemaError, SelfDistillRow, SftRow, atomic_write_json, emit_final_json
+from exp_align.sprint import explain
 
 SCHEMAS = {"sft": SftRow, "self_distill": SelfDistillRow, "offline_grpo": OfflineGrpoRow}
 
@@ -75,6 +76,8 @@ def apply(data, reviews):
             isinstance(review[k], str) and review[k].strip() for k in ("verified_by", "answer", "model_revision")
         ):
             raise SchemaError("Missing independent explanation verification")
+        if review["model_revision"] != explain.MODEL:
+            raise SchemaError(f"T6b requires explanations from {explain.MODEL}")
         answer = review["answer"]
         if len(answer) > export.ANSWER_MAX_CHARS or "<|" in answer:
             raise SchemaError("Invalid explanation")

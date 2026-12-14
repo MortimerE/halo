@@ -104,7 +104,7 @@ class SprintTests(unittest.TestCase):
             "status": "accepted",
             "verified_by": "fixture",
             "answer": "New explanation",
-            "model_revision": "fixture",
+            "model_revision": "mistral-small-2603",
         }
         result = release.apply(data, [response])
         self.assertEqual(result["sft"], data["sft"])
@@ -116,9 +116,44 @@ class SprintTests(unittest.TestCase):
             )
         with self.assertRaises(SchemaError):
             release.apply(data, [{**response, "request_digest": "stale"}])
+        with self.assertRaisesRegex(SchemaError, "mistral-small-2603"):
+            release.apply(data, [{**response, "model_revision": "mistral-small-latest"}])
+
+    def test_explanation_model_pin(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        row = {"messages": [], "verified_hint": "example", "hint_id": "first"}
+        row["request_digest"] = release.digest(row)
+        wrong = SimpleNamespace(models=["mistral-small-2506"], usd_per_mtok_in=1, usd_per_mtok_out=1)
+        with patch.object(explain.collect, "_default_transport", return_value=(402, "")) as post:
+            with self.assertRaisesRegex(SchemaError, "mistral-small-2603"):
+                explain.run([row], wrong, 1, 10**12, root / "wrong")
+            post.assert_not_called()
+            self.assertFalse((root / "wrong").exists())
+        provider = explain.provider_for(SimpleNamespace(provider_file=None, execute=None))
+        self.assertEqual(provider.models, ("mistral-small-2603",))
+        self.assertEqual(provider.api_key, "")
+        with (
+            patch.object(explain.qwen_mining, "_hosted", return_value=wrong),
+            self.assertRaisesRegex(SchemaError, "mistral-small-2603"),
+        ):
+            explain.provider_for(SimpleNamespace(provider_file="custom", execute=None))
+        reply = {
+            "model": "mistral-small-latest",
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            "choices": [{"finish_reason": "stop", "message": {"content": "Example"}}],
+        }
+        with patch.object(explain.collect, "_default_transport", return_value=(200, json.dumps(reply))) as post:
+            with self.assertRaisesRegex(SchemaError, "actual model"):
+                explain.run([row], provider, 1, 10**12, root / "mismatch")
+            self.assertEqual(post.call_args.args[1]["model"], "mistral-small-2603")
+        reply["model"] = "mistral-small-2603"
+        with patch.object(explain.collect, "_default_transport", return_value=(200, json.dumps(reply))):
+            explain.run([row], provider, 1, 10**12, root / "good")
+        (review,) = json.loads((root / "good" / "reviews.json").read_text())["reviews"]
+        self.assertEqual((review["model_revision"], review["status"]), ("mistral-small-2603", "pending"))
 
     def test_explanation_cutoff_and_exhaustion(self):
-        provider = SimpleNamespace(models=["fixture"], usd_per_mtok_in=1, usd_per_mtok_out=1)
+        provider = SimpleNamespace(models=["mistral-small-2603"], usd_per_mtok_in=1, usd_per_mtok_out=1)
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         row = {"messages": [], "verified_hint": "example"}
         row["request_digest"] = release.digest(row)
