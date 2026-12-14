@@ -21,7 +21,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from exp_align.data import collect, transfer_panel  # noqa: E402
+from exp_align.data import collect, paper_roots, transfer_panel  # noqa: E402
 from exp_align.environments.minecraft.scenarios import SKILL_VERSIONS, generate_scenario, split_of  # noqa: E402
 from exp_align.eval import run_eval  # noqa: E402
 from exp_align.schemas import (  # noqa: E402
@@ -81,12 +81,28 @@ def check_template(messages: list[Msg], rendered: str, *, preset: str = "qwen3-4
         raise SchemaError("Pinned Qwen template mismatch")
 
 
+@cache
+def _reserved(start: int) -> frozenset[int]:
+    stop = start + 1000
+    reserved = {seed for _, seed in transfer_panel.cases() if start <= seed < stop}
+    for first in transfer_panel.FRESH_BLOCKS:
+        if first < stop and start < first + 1000:
+            reserved.update(seed for panel in transfer_panel.fresh_cases(first) for _, seed in panel)
+    for panel, first in transfer_panel.PAPER_WINDOWS.items():
+        if first < stop and start < first + 5000:
+            reserved.update(seed for _, seed in transfer_panel.paper_cases(panel))
+    if paper_roots.WINDOW.start < stop and start < paper_roots.WINDOW.stop:
+        reserved.update(seed for _, seed in paper_roots.select(1))
+    return frozenset(reserved)
+
+
 def hard_seeds(counts: dict[str, int], threshold: int) -> list[int]:
     if threshold not in range(6) or any(
         split_of(int(seed)) != "train" or count not in range(7) for seed, count in counts.items()
     ):
         raise SchemaError("Invalid success counts or non-training seed in selection")
-    return sorted(int(seed) for seed, count in counts.items() if count <= threshold)
+    candidates = (int(seed) for seed, count in counts.items() if count <= threshold)
+    return sorted(seed for seed in candidates if seed not in _reserved(seed // 1000 * 1000))
 
 
 def _hosted(args: argparse.Namespace) -> collect.ProviderSpec:
@@ -198,12 +214,7 @@ def _sample_window(counts: dict[str, int], start: int, episodes: int) -> list[in
         return (history[opportunity, difficulty, band] + 2 * rate) / (history[opportunity, difficulty, "total"] + 2)
 
     rng = random.Random(start)
-    reserved = {seed for _, seed in transfer_panel.cases()} if start in transfer_panel.WINDOW else set()
-    if start in transfer_panel.FRESH_BLOCKS:
-        reserved.update(seed for panel in transfer_panel.fresh_cases(start) for _, seed in panel)
-    for panel, first in transfer_panel.PAPER_WINDOWS.items():
-        if first < start + 1000 and start < first + 5000:
-            reserved.update(seed for _, seed in transfer_panel.paper_cases(panel))
+    reserved = _reserved(start)
     pool = {seed: stratum(seed) for seed in range(start, start + 1000) if seed not in reserved}
     if episodes > len(pool):
         raise SchemaError("Requested tranche would reuse a reserved transfer diagnostic")
