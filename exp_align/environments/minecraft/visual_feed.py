@@ -321,11 +321,14 @@ def synthesize_visual_frames(snapshot: WorldSnapshot) -> tuple[dict[str, Any], .
     )
 
 
-def render_visual_feed(frames: Sequence[Mapping[str, Any]], *, interval_sec: float = VISUAL_INTERVAL_SEC) -> str:
+def render_visual_feed(
+    frames: Sequence[Mapping[str, Any]], *, interval_sec: float | None = VISUAL_INTERVAL_SEC
+) -> str:
     """Render 3-frame visuospatial sequence into compact text block."""
     if not frames:
         return ""
-    lines = [f"{VISUAL_FEED_MARKER} (egocentric, {interval_sec:.1f}s intervals)"]
+    cadence = "time relative to this decision" if interval_sec is None else f"{interval_sec:.1f}s intervals"
+    lines = [f"{VISUAL_FEED_MARKER} (egocentric, {cadence})"]
     for fr in frames:
         off = float(fr.get("t_offset_s", 0.0))
         tag = f"[t{off:+.1f}s]" if off < 0.0 else "[t-0.0s]"

@@ -20,13 +20,11 @@ class Grammar:
                 raise SchemaError("Action decoder literal failed tokenizer round trip")
             return tuple(ids)
 
-        self.root = {}
+        self._headers = []
         for prefix in mechanics_arms.headers():
-            skill = json.loads(prefix.split(", ", 1)[0] + "}")["action_type"]
-            node = self.root
-            for token in encode(prefix):
-                node = node.setdefault(token, {})
-            node[None] = skill
+            header = json.loads(prefix.partition(', "item_or_blueprint":')[0] + "}")
+            self._headers.append((header["action_type"], header["target_player"], encode(prefix)))
+        self.configure_skills(ac.SKILLS, ac.TRADE_NPCS)
         # Qwen byte-level BPE. Leave all public IDs and coordinates available,
         # including namespaced and spaced forms. Speech after the delimiter is free.
         vocab = tokenizer.get_vocab()
@@ -41,6 +39,21 @@ class Grammar:
         self.more = (*rest, self.amount[0])
         self.number = (*self.digits, self.message[0])
         self.indices = {}
+
+    def configure_skills(self, skills, trade_targets):
+        """Bind a worker to its fixed dispatcher once, independently of any decision or scenario."""
+        if not skills or not set(skills) <= ac.SKILLS.keys() or not set(trade_targets) <= set(ac.TRADE_NPCS):
+            raise SchemaError("Unknown worker capability")
+        if "trade" in skills and not trade_targets:
+            raise SchemaError("Trade requires a supported NPC type")
+        self.root = {}
+        for skill, target, tokens in self._headers:
+            if skill not in skills or (skill == "trade" and target not in trade_targets):
+                continue
+            node = self.root
+            for token in tokens:
+                node = node.setdefault(token, {})
+            node[None] = skill
 
     def index(self, input_ids, tokens):
         # Reuse the large identifier masks across calls. Small transitions are

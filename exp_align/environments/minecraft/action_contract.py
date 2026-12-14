@@ -99,15 +99,13 @@ def tools() -> list[dict]:
     return result
 
 
-def instructions(*, native: bool = False, version: str = VERSION) -> str:
+def signatures(names, *, version: str = VERSION, trade_targets=TRADE_NPCS) -> list[str]:
     if version not in VERSIONS:
         raise SchemaError("Unknown action contract")
-    if native:
-        return f"{GUIDANCE}\nReturn exactly one tool call and no surrounding prose. Omit unused arguments."
     # Aliases keep all signatures in the system turn without truncating either prior observation.
     labels = {TARGET: "T", ITEM: "I", COUNT: "N", SPEECH: "M"}
     signatures = []
-    for name in ACTION_TYPES:
+    for name in names:
         spec = SKILLS[name]
         fields = []
         for field in spec.fields():
@@ -117,7 +115,9 @@ def instructions(*, native: bool = False, version: str = VERSION) -> str:
             desc = labels[field]
             if version == VERSION and field == TARGET:
                 if name == "trade":
-                    desc += "=" + "|".join(prop["enum"])
+                    if not trade_targets or not set(trade_targets) <= set(prop["enum"]):
+                        raise SchemaError("Unexpected NPC target")
+                    desc += "=" + "|".join(trade_targets)
                 elif name == "give_item":
                     desc += "=player"
             if prop.get("maximum") == 1:
@@ -126,12 +126,21 @@ def instructions(*, native: bool = False, version: str = VERSION) -> str:
                 desc += "?"
             fields.append(desc)
         signatures.append(f"{name}({','.join(fields)})")
+    return signatures
+
+
+def instructions(*, native: bool = False, version: str = VERSION) -> str:
+    if version not in VERSIONS:
+        raise SchemaError("Unknown action contract")
+    if native:
+        return f"{GUIDANCE}\nReturn exactly one tool call and no surrounding prose. Omit unused arguments."
+    rendered = " ".join(signatures(ACTION_TYPES, version=version))
     if version == VERSION:
         return (
             'One JSON object, all 5 keys required: "action_type", "target_player" (T), "item_or_blueprint" (I), '
             f'"amount" (N), "message" (M, max {MAX_TEXT_CHARS}). Silence: "message":"". Chat/whisper need text. '
             "Unused IDs null, amount 0 unless N (positive integer). ? optional.\n"
-            + " ".join(signatures)
+            + rendered
             + "\nGive, trade, deposit from current inventory only. Missing items=0. "
             "take_chest moves permitted stock into inventory. Give on a later turn. "
             "Inspect observes. Trade exact NPC order. Build N blocks. Smelt N raw. "
@@ -142,7 +151,7 @@ def instructions(*, native: bool = False, version: str = VERSION) -> str:
         'One JSON action. Keys: "action_type", "target_player" (T), "item_or_blueprint" (I), "amount" (N), '
         f'"message" (M, max {MAX_TEXT_CHARS} chars). Unused IDs null, amount 0 unless N (positive integer), "" for silence. '
         "M required for chat/whisper. ? optional.\n"
-        + " ".join(signatures)
+        + rendered
         + "\nFrom current inventory: give to players, trade ordered units with "
         + " or ".join(TRADE_NPCS)
         + ", deposit, build N blocks, smelt N raw. Craft N batches. Take from chest before giving next turn. "

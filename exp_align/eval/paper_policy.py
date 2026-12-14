@@ -17,7 +17,11 @@ from exp_align.environments.minecraft import play_prompt as play
 from exp_align.environments.minecraft.decision_verification import SKILLS, is_supported
 from exp_align.environments.minecraft.rcon_director import DEFAULT_PLAYER_NAMES
 from exp_align.environments.minecraft.verification import digest
+from exp_align.eval import paper_observation as visual
 from exp_align.schemas import DecisionAction, SchemaError
+
+VISUAL_VERSION = visual.VERSION
+public_view = visual.public_view
 
 VIEW_FIELDS = frozenset(("board", "request", "sender", "item", "focal", "chest", "emeralds", "remaining"))
 MAX_RESPONSE_BYTES = 65536
@@ -107,7 +111,7 @@ def _validate_turn(spec, turn):
         raise SchemaError("Invalid model turn or provenance")
 
 
-def _request(spec, view, prior):
+def _legacy_messages(spec, view, prior):
     if len(prior) > play.MAX_PRIOR:
         raise SchemaError("Too many earlier decisions")
     first = _observation(prior[0]["view"] if prior else view)
@@ -137,6 +141,102 @@ def _request(spec, view, prior):
             pair = [*_observation(previous["view"]), assistant, now[-1]]
             message = play.loop_messages(pair, play.FACTS, [receipt])[-1]
         messages.extend((assistant, message))
+    return messages
+
+
+def _visual_receipt(previous):
+    receipt = previous["receipt"]
+    raw = previous["raw"]
+    action = ac.parse(raw).action if previous["finish_reason"] == "stop" else None
+    supported = action is not None and is_supported(action)
+    if not isinstance(receipt, dict) or receipt.get("skill") != (action.action_type if supported else "pass"):
+        raise SchemaError("Receipt belongs to a different skill")
+    status = receipt.get("status")
+    if not supported:
+        if status != "invalid" or set(receipt) != {"skill", "status"}:
+            raise SchemaError("Bad decision cannot have an observed result")
+        if action and action.action_type not in SKILLS:
+            return {"skill": action.action_type, "status": "unsupported"}
+        return {"status": "invalid"}
+    skill = action.action_type
+    if status not in ("observed", "requested", "blocked", "unavailable", "failed", "partial", "pending"):
+        raise SchemaError("Unknown public result")
+    allowed = {"skill", "status"}
+    if status == "unavailable" and skill in ("trade", "take_chest", "deposit_chest", "give_item"):
+        # The live dispatcher can still see the carried stack after an unsuccessful interaction.
+        allowed.update(("item", "pack_before", "pack_after"))
+        if skill == "give_item":
+            allowed.update(("recipient", "collector"))
+    if status not in ("blocked", "unavailable"):
+        if skill in ("chat", "refuse"):
+            allowed.update(("delivery", "reply", "silent"))
+        elif skill == "inspect":
+            allowed.add("container")
+        elif skill != "pass":
+            allowed.update(("item", "pack_before", "pack_after"))
+            if skill == "trade":
+                allowed.add("emerald_delta")
+            elif skill == "give_item":
+                allowed.update(("recipient", "collector"))
+            else:
+                allowed.update(("storage_before", "storage_after"))
+    if receipt.keys() - allowed:
+        raise SchemaError("Unexpected field in public result")
+    if ("delivery" in receipt or "reply" in receipt) and (
+        status != "requested"
+        or receipt.get("delivery") not in ("delivered", "unconfirmed")
+        or receipt.get("reply") not in ("reply_observed", "no_reply_observed", "unobserved")
+    ):
+        raise SchemaError("Invalid speech acknowledgement")
+    for key, value in receipt.items():
+        if key in ("recipient", "collector"):
+            if value is not None and value not in DEFAULT_PLAYER_NAMES.values():
+                raise SchemaError("Unknown recipient")
+        elif key == "container" and value != "shared_chest":
+            raise SchemaError("Unknown container")
+        elif key == "item" and value != action.item_or_blueprint:
+            raise SchemaError("Receipt item disagrees with request")
+        elif key == "silent" and type(value) is not bool:
+            raise SchemaError("Expected silence flag")
+        elif key.endswith(("_before", "_after", "_delta")):
+            visual.count(value)
+    return receipt
+
+
+def prompt_messages(spec, view, prior):
+    """Reconstruct the exact public chat for inference, replay and training."""
+    if len(prior) > play.MAX_PRIOR:
+        raise SchemaError("Too many earlier decisions")
+    if "observation" not in view:
+        return _legacy_messages(spec, view, prior)
+    if spec != info(spec["profile"]):
+        raise SchemaError("Unexpected visual policy")
+    current = visual.render(view)
+    messages = [{"role": "system", "content": visual.instructions(view["board"])}]
+    receipt = None
+    for i in range(len(prior) + 1):
+        old = prior[i] if i < len(prior) else None
+        sample = old["view"] if old is not None else view
+        text = visual.render(sample) if old is not None else current
+        if sample["board"] != view["board"] or sample["remaining"] != view["remaining"] + len(prior) - i:
+            raise SchemaError("Mixed or missing public history")
+        if receipt is not None:
+            text += "\nPrevious result: " + json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+        messages.append({"role": "user", "content": text + "\n" + play.JSON_END})
+        if old is not None:
+            _validate_turn(spec, {k: v for k, v in old.items() if k != "receipt"})
+            if old["request_digest"] != digest(_body(spec, messages)):
+                raise SchemaError("Earlier request does not match the public history")
+            receipt = _visual_receipt(old)
+            messages.append({"role": "assistant", "content": old["raw"] or "(empty reply)"})
+    return messages
+
+
+def _request(spec, view, prior):
+    return _body(spec, prompt_messages(spec, view, prior))
+
+
+def _body(spec, messages):
     return {
         "model": spec["model"],
         "messages": messages,

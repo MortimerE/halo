@@ -126,6 +126,11 @@ class SkillDispatcher {
     return null;
   }
 
+  _observeChest(chest, nowMs) {
+    const contents = typeof chest.containerItems === 'function' ? chest.containerItems() : chest.items;
+    return this.sampler.recordChestContents(contents, nowMs);
+  }
+
   _resolveItemId(itemName) {
     if (!itemName) return null;
     const clean = String(itemName).replace(/^minecraft:/, '');
@@ -334,8 +339,11 @@ class SkillDispatcher {
         const chest = await this._openChestWindow(chestPos);
         if (chest) {
           try {
-            const contents = typeof chest.containerItems === 'function' ? chest.containerItems() : chest.items || {};
-            this.sampler.recordChestContents(contents, nowMs);
+            if (!this._observeChest(chest, nowMs)) {
+              status = 'unavailable';
+              detail = 'unreadable chest';
+              break;
+            }
           } finally {
             if (typeof chest.close === 'function') await chest.close();
           }
@@ -461,14 +469,12 @@ class SkillDispatcher {
           if (chest) {
             try {
               const itemId = this._resolveItemId(act.item_or_blueprint);
-              if (itemId != null && typeof chest.deposit === 'function' && act.amount > 0) {
-                this.sampler.recordChestContents(chest.containerItems(), nowMs);
+              if (this._observeChest(chest, nowMs) && itemId != null && typeof chest.deposit === 'function' && act.amount > 0) {
                 stockBefore = this.sampler.chestContents[item] || 0;
                 await chest.deposit(itemId, null, act.amount);
-                status = 'requested';
+                status = this._observeChest(chest, nowMs) ? 'requested' : 'partial';
+                if (status === 'partial') this.sampler.chestUpdatedMs = null;
               }
-              const contents = typeof chest.containerItems === 'function' ? chest.containerItems() : chest.items || {};
-              this.sampler.recordChestContents(contents, nowMs);
             } finally {
               if (typeof chest.close === 'function') await chest.close();
             }
@@ -488,17 +494,13 @@ class SkillDispatcher {
           if (chest) {
             try {
               const itemId = this._resolveItemId(act.item_or_blueprint);
-              const stock = chest.containerItems?.() ?? chest.items ?? {};
-              const available = Array.isArray(stock)
-                ? stock.reduce((n, item) => n + ((item.type === itemId || item.name === act.item_or_blueprint) ? item.count : 0), 0)
-                : stock[act.item_or_blueprint] || 0;
+              const available = this._observeChest(chest, nowMs) ? this.sampler.chestContents[item] || 0 : 0;
               if (itemId != null && typeof chest.withdraw === 'function' && act.amount > 0 && available >= act.amount) {
                 stockBefore = available;
                 await chest.withdraw(itemId, null, act.amount);
-                status = 'requested';
+                status = this._observeChest(chest, nowMs) ? 'requested' : 'partial';
+                if (status === 'partial') this.sampler.chestUpdatedMs = null;
               }
-              const contents = typeof chest.containerItems === 'function' ? chest.containerItems() : chest.items || {};
-              this.sampler.recordChestContents(contents, nowMs);
             } finally {
               if (typeof chest.close === 'function') await chest.close();
             }

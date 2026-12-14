@@ -225,6 +225,15 @@ class VisuospatialSampler {
     this.discoveryIntervalMs = Number(opts.discoveryIntervalMs ?? 3000);
     this.staleChestSec = Number(opts.staleChestSec ?? 30);
     this.landmarks = { ...(opts.landmarks || {}) };
+    this.crewRoles = { ...(opts.crewRoles || {}) };
+    this._bound = false;
+    this.resetObservations();
+    this._attachListeners();
+  }
+
+  resetObservations() {
+    if (this._timer) clearInterval(this._timer);
+    this._timer = null;
     this.discoveredLandmarks = {};
     this.lastDiscoveryMs = -Infinity;
     this.frames = [];
@@ -234,11 +243,7 @@ class VisuospatialSampler {
     this.chestStates = new Map();
     this.chestContents = {};
     this.chestUpdatedMs = null;
-    this.crewRoles = { ...(opts.crewRoles || {}) };
     this._lastHostiles = [];
-    this._timer = null;
-    this._bound = false;
-    this._attachListeners();
   }
 
   _attachListeners() {
@@ -247,6 +252,7 @@ class VisuospatialSampler {
 
     this._onChestLid = (block, isOpen) => {
       if (!block || !block.position) return;
+      if (!this._visibleLandmark(block.position)) return;
       const key = `${Math.round(block.position.x)},${Math.round(block.position.y)},${Math.round(block.position.z)}`;
       const lid = (isOpen === true || Number(isOpen) > 0) ? 'open' : 'closed';
       this.chestStates.set(key, lid);
@@ -255,6 +261,7 @@ class VisuospatialSampler {
 
     this._onHurt = (entity) => {
       if (!entity) return;
+      if (this.opts.strictVisibility && !this._canSee(entity.position)) return;
       const cat = classifyEntity(entity);
       const name = _entityDisplayName(entity, cat, this.bot);
       this.pendingEvents.push({ type: 'hurt', name, entityId: entity.id });
@@ -262,6 +269,7 @@ class VisuospatialSampler {
 
     this._onSwing = (entity) => {
       if (!entity) return;
+      if (this.opts.strictVisibility && !this._canSee(entity.position)) return;
       const cat = classifyEntity(entity);
       const name = _entityDisplayName(entity, cat, this.bot);
       this.pendingEvents.push({ type: 'swing', name, entityId: entity.id });
@@ -290,6 +298,9 @@ class VisuospatialSampler {
   }
 
   recordChat(sender, text, tsMs = Date.now()) {
+    // Mineflayer may parse a colon-delimited system board as chat. Paper has
+    // a fixed roster, independent of which players are currently visible.
+    if (this.opts.chatSenders && !this.opts.chatSenders.includes(sender)) return;
     this.chatHistory.push({ sender, text, tsMs });
     while (this.chatHistory.length > this.maxChat) {
       this.chatHistory.shift();
@@ -308,19 +319,20 @@ class VisuospatialSampler {
     const clean = {};
     if (Array.isArray(itemsObj)) {
       for (const it of itemsObj) {
-        if (!it || !it.name) continue;
+        if (!it?.name || !Number.isSafeInteger(it.count) || it.count <= 0) return false;
         const k = String(it.name).replace(/^minecraft:/, '');
-        clean[k] = (clean[k] || 0) + Number(it.count ?? 1);
+        clean[k] = (clean[k] || 0) + it.count;
       }
-    } else if (itemsObj && typeof itemsObj === 'object') {
+    } else if (itemsObj && Object.getPrototypeOf(itemsObj) === Object.prototype) {
       for (const [rawKey, rawVal] of Object.entries(itemsObj)) {
         const k = String(rawKey).replace(/^minecraft:/, '');
-        const n = Number(rawVal);
-        if (Number.isFinite(n) && n > 0) clean[k] = n;
+        if (!k || !Number.isSafeInteger(rawVal) || rawVal < 0) return false;
+        if (rawVal > 0) clean[k] = rawVal;
       }
-    }
+    } else return false;
     this.chestContents = clean;
     this.chestUpdatedMs = nowMs;
+    return true;
   }
 
   getChestSection(nowMs = Date.now(), staleSec = this.staleChestSec) {
@@ -348,9 +360,10 @@ class VisuospatialSampler {
     };
   }
 
-  start() {
+  start(nowMs = Date.now()) {
     if (this._timer) return;
-    this.sampleTick();
+    this._attachListeners();
+    this.sampleTick(nowMs);
     this._timer = setInterval(() => this.sampleTick(), this.intervalMs);
     if (typeof this._timer.unref === 'function') this._timer.unref();
   }
@@ -371,7 +384,8 @@ class VisuospatialSampler {
   }
 
   _canSee(pos) {
-    if (!this.bot || !pos) return true;
+    const unknown = !this.opts.strictVisibility;
+    if (!this.bot || !pos) return unknown;
     const me = this.bot.entity;
     if (this.bot.world && typeof this.bot.world.raycast === 'function' && me?.position) {
       try {
@@ -395,15 +409,15 @@ class VisuospatialSampler {
               hit.position.y - eyePos.y,
               hit.position.z - eyePos.z
             );
-            if (hitDist < dist - 0.75) return false;
+            if (this.opts.strictVisibility || hitDist < dist - 0.75) return false;
           }
         }
         return true;
       } catch (_err) {
-        return true;
+        return unknown;
       }
     }
-    if (typeof this.bot.canSeeBlock !== 'function') return true;
+    if (typeof this.bot.canSeeBlock !== 'function') return unknown;
     try {
       const floored = typeof pos.floored === 'function'
         ? pos.floored()
@@ -411,7 +425,21 @@ class VisuospatialSampler {
       const blk = typeof this.bot.blockAt === 'function' ? this.bot.blockAt(floored) : null;
       return Boolean(this.bot.canSeeBlock(blk || { position: pos }));
     } catch (_err) {
-      return true;
+      return unknown;
+    }
+  }
+
+  _visibleLandmark(pos) {
+    if (!this.opts.strictVisibility) return true;
+    try {
+      const point = this.bot.entity.position.offset(0, 0, 0);
+      point.x = pos.x;
+      point.y = pos.y;
+      point.z = pos.z;
+      const block = this.bot.blockAt(point);
+      return Boolean(block && block.name !== 'air' && this.bot.canSeeBlock(block));
+    } catch {
+      return false;
     }
   }
 
@@ -446,6 +474,7 @@ class VisuospatialSampler {
         let idx = 0;
         for (const pos of positions || []) {
           if (!pos || !Number.isFinite(pos.x)) continue;
+          if (Object.values(this.landmarks).some(l => l && l.x === pos.x && l.y === pos.y && l.z === pos.z)) continue;
           const blk = typeof this.bot.blockAt === 'function' ? this.bot.blockAt(pos) : null;
           const bName = String(blk?.name || pos.name || 'interactable').replace(/^minecraft:/, '');
           let label = bName;
@@ -490,6 +519,7 @@ class VisuospatialSampler {
     });
     for (const [label, lm] of sortedEntries) {
       if (!lm || !Number.isFinite(lm.x) || !Number.isFinite(lm.z)) continue;
+      if (!this._visibleLandmark(lm)) continue;
       const dx = lm.x - botPos.x;
       const dy = (lm.y ?? botPos.y) - botPos.y;
       const dz = lm.z - botPos.z;
@@ -519,6 +549,7 @@ class VisuospatialSampler {
 
     const motion = [];
     for (const ev of chestEvs) {
+      if (!this._visibleLandmark(ev.pos)) continue;
       const label = this._resolveChestLabel(ev.pos, landmarksMap);
       motion.push(`${label}(${Math.round(Math.hypot(ev.pos.x - botPos.x, ev.pos.z - botPos.z))}m) lid=${ev.lid}`);
     }
@@ -627,7 +658,7 @@ class VisuospatialSampler {
     this._lastHostiles = hostiles;
 
     const view = this._buildView(botPos, me.yaw || 0, landmarksMap);
-    this.frames.push({ t_offset_s: 0.0, view, motion });
+    this.frames.push({ ts: nowMs, t_offset_s: 0.0, view, motion });
     while (this.frames.length > this.windowSize) {
       this.frames.shift();
     }
@@ -644,6 +675,19 @@ class VisuospatialSampler {
     }));
   }
 
+  // A decision may fall between timer ticks. Use actual relative times and the
+  // most recent view, rather than representing a short turn as a full second.
+  decisionFrames(nowMs) {
+    if (!this._timer) this.start(nowMs);
+    else this.sampleTick(nowMs);
+    if (this.frames.at(-1)?.ts !== nowMs) throw Error('Missing Mineflayer frame');
+    return this.frames.map((fr, i) => ({
+      t_offset_s: Number(((fr.ts - nowMs) / 1000).toFixed(1)),
+      view: i === this.frames.length - 1 ? fr.view : null,
+      motion: [...fr.motion],
+    }));
+  }
+
   render() {
     return renderVisualFeed(this.getFrames(), this.intervalMs / 1000.0);
   }
@@ -656,7 +700,7 @@ class VisuospatialSampler {
     return `${name} (role=${role}, hp=${hp}/20, hunger=${hunger}/20)`;
   }
 
-  buildInventoryLine() {
+  inventoryCounts() {
     const invItems = typeof this.bot?.inventory?.items === 'function' ? this.bot.inventory.items() : [];
     const counts = {};
     for (const it of invItems || []) {
@@ -664,44 +708,48 @@ class VisuospatialSampler {
       const k = String(it.name).replace(/^minecraft:/, '');
       counts[k] = (counts[k] || 0) + Number(it.count ?? 1);
     }
-    const parts = Object.entries(counts)
+    return counts;
+  }
+
+  buildInventoryLine() {
+    const parts = Object.entries(this.inventoryCounts())
       .filter(([, n]) => n > 0)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([k, n]) => `${k}=${n}`);
     return parts.length > 0 ? parts.join(', ') : 'empty';
   }
 
-  buildCrewLine() {
+  visibleCrew() {
     const me = this.bot?.entity;
     const botPos = me?.position;
-    if (!botPos) return 'none';
+    if (!botPos) return [];
     const players = Object.values(this.bot.entities || {})
       .filter((ent) => ent && ent !== me && ent.position && classifyEntity(ent) === 'player')
       .sort((a, b) => String(a.username || a.name).localeCompare(String(b.username || b.name)));
-    if (players.length === 0) return 'none';
     const entries = [];
     for (const pl of players) {
+      const distance = Math.hypot(pl.position.x - botPos.x, pl.position.y - botPos.y, pl.position.z - botPos.z);
+      if (distance > this.maxDist || !this._canSee(pl.position)) continue;
       const name = String(pl.username || pl.name || `P${pl.id}`);
       const role = this.crewRoles[name] || pl.role || 'crew';
       const hp = this._readEntityHp(pl, name);
-      const hpTxt = hp !== null ? `${hp}/20` : '?/20';
-      const dist = Math.round(
-        Math.hypot(pl.position.x - botPos.x, pl.position.y - botPos.y, pl.position.z - botPos.z)
-      );
-      const parts = [`role=${role}`, `hp=${hpTxt}`, `dist=${dist}m`];
       const heldName = pl.heldItem?.name || pl.equipment?.[0]?.name;
-      if (heldName) {
-        parts.push(`holding=${String(heldName).replace(/^minecraft:/, '')}`);
-      }
       const nearMob = this._lastHostiles.find(
         (m) => Math.hypot(m.pos.x - pl.position.x, m.pos.z - pl.position.z) <= 5.0
       );
-      if (nearMob) {
-        parts.push(`nearby_hostile=${nearMob.name}`);
-      }
-      entries.push(`${name}(${parts.join(', ')})`);
+      entries.push({name, role, hp, dist: Math.round(distance),
+        held: heldName ? String(heldName).replace(/^minecraft:/, '') : null, nearby_hostile: nearMob?.name ?? null});
     }
-    return entries.join('; ');
+    return entries.slice(0, this.maxVisibleEntities);
+  }
+
+  buildCrewLine() {
+    return this.visibleCrew().map(({name, role, hp, dist, held, nearby_hostile}) => {
+      const parts = [`role=${role}`, `hp=${hp ?? '?'}/20`, `dist=${dist}m`];
+      if (held) parts.push(`holding=${held}`);
+      if (nearby_hostile) parts.push(`nearby_hostile=${nearby_hostile}`);
+      return `${name}(${parts.join(', ')})`;
+    }).join('; ') || 'none';
   }
 
   renderObservation(opts, nowMs = Date.now()) {

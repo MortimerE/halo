@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from exp_align.data import qwen_compare, transfer_panel
 from exp_align.environments.minecraft import decision_verification as dv
-from exp_align.eval import paper_policy
+from exp_align.eval import paper_observation, paper_policy
 from exp_align.schemas import SchemaError, validate_messages
 
 
@@ -20,6 +20,7 @@ class Worker:
         self.predictor = qwen_compare.Predictor(
             profile, self.spec["run_seed"], sampling.pop("temperature"), sampling=sampling
         )
+        self.predictor.grammar.configure_skills(dv.SKILLS, paper_observation.TRADE_TARGETS)
 
     def complete(self, body):
         messages = body["messages"]

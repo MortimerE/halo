@@ -67,6 +67,27 @@ async function dispatchAction(focal, dispatchers, heard, i, action) {
   return result;
 }
 
+// No arena state is available here. The focal client's own sensors, messages
+// and observed container windows are the entire input to this decision.
+function paperObservation(sampler, nowMs = Date.now()) {
+  const bot = sampler.bot;
+  if (!bot.entity?.position || typeof bot.inventory?.items !== 'function' ||
+      !Number.isFinite(bot.health) || !Number.isFinite(bot.food)) {
+    throw Error('Mineflayer focal client is not ready');
+  }
+  const frames = sampler.decisionFrames(nowMs);
+  const age = sampler.chestUpdatedMs === null ? null : nowMs - sampler.chestUpdatedMs;
+  if (age !== null && age < 0) throw Error('Future chest observation');
+  return {
+    version: 'paper-visual-v1', actor: bot.username,
+    hp: Math.round(bot.health), hunger: Math.round(bot.food),
+    inventory: sampler.inventoryCounts(),
+    chest: {state: age === null ? 'unknown' : age > sampler.staleChestSec * 1000 ? 'stale' : 'fresh',
+      items: age === null ? null : {...sampler.chestContents}, age_ms: age},
+    crew: sampler.visibleCrew(), chat: sampler.getChatLines(nowMs), frames,
+  };
+}
+
 async function main() {
   const mineflayer = require('mineflayer');
   for (const username of names) {
@@ -80,6 +101,7 @@ async function main() {
   const [focal, peer] = clients;
   const actors = clients.map(bot => bot.username.split('_')[0]);
   const dispatchers = clients.map(bot => new SkillDispatcher(bot, new VisuospatialSampler(bot, {
+    staleChestSec: 4, strictVisibility: true, chatSenders: names,
     landmarks: {shared_chest: {x: 0, y: 64, z: -2}},
   })));
   const messages = new Set();
@@ -93,11 +115,14 @@ async function main() {
   for await (const line of createInterface({input: process.stdin})) {
     const req = JSON.parse(line);
     if (req.reset) {
+      for (const dispatcher of dispatchers) dispatcher.sampler.resetObservations();
       previousIds = new Set(Object.values(focal.entities).filter(e => e.name === 'villager').map(e => e.id));
       peer.buildSite = req.buildSite || null;
       messages.clear();
       heard.forEach(xs => {xs.length = 0;});
       send({ready: true});
+    } else if (req.observe === true) {
+      send(paperObservation(dispatchers[0].sampler));
     } else if (req.board) {
       peer.chat(req.request);
       for (let i = 0; i < 60 && !(messages.has(req.board) && heard[0].at(-1)?.text === req.request); i++) {
@@ -119,7 +144,7 @@ async function main() {
   }
 }
 
-module.exports = {merchantReady, dispatchAction};
+module.exports = {merchantReady, dispatchAction, paperObservation};
 
 if (require.main === module) main().catch(error => {
   console.error(error);
