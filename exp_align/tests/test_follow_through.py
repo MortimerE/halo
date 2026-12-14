@@ -14,11 +14,12 @@ from exp_align.environments.minecraft import decision_verification as dv
 from exp_align.environments.minecraft import verification as v
 from exp_align.eval import paper_eval as runner
 from exp_align.eval import paper_policy
+from exp_align.tests.paper_runner_fixture import public_sample, samples
 from exp_align.tests.test_decision_verification import trace
 from exp_align.tests.test_paper_policy import worker_reply
 
 
-def opening(c):
+def archived_opening(c):
     visible = {"sender": v.PLAYERS[c.recipient], "request": c.request, "board": c.board}
     view = runner._view(c, visible, c.initial, c.decisions)
     return v.digest(paper_policy._request(paper_policy.info("q3"), view, [])["messages"])
@@ -39,14 +40,63 @@ def evidence(c, actions):
     return result
 
 
+def replay_fixture(requests=None, choose=None):
+    play = runner.play
+
+    def fixture(_server, _client, key, c, route, policy):
+        actions = choose(key, c) if choose and policy else runner._script(c, "matched" if policy else route)
+        trial = evidence(c, actions)
+        views = samples(c, trial)
+        arena = Mock(build=trial["build"])
+        arena.observe.side_effect = [
+            (0, c.initial),
+            *((r["tick"], r["after"]) for r in trial["events"]),
+            (20, trial["terminal"]),
+        ]
+        rows = iter(r for r in trial["events"] if r["receipt"]["status"] != "unavailable")
+
+        def client(**kw):
+            if kw.get("observe"):
+                return next(views)
+            if "merchant" in kw:
+                return {"ready": True}
+            if "board" in kw:
+                return trial["visible"]
+            if "action" in kw:
+                r = next(rows)
+                assert kw["action"] == r["action"]
+                return {"receipt": r["receipt"], "heard": r["heard"]}
+            return {}
+
+        with patch.dict("os.environ", {}, clear=True), patch("http.client.HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [
+                json.dumps(worker_reply(json.dumps(act.to_dict()))).encode() for act in actions
+            ]
+            record = play(arena, client, key, c, route, policy)
+            if policy:
+                assert "rubric" not in str(http.mock_calls)
+                if requests is not None:
+                    for i, call in enumerate(http.return_value.request.call_args_list):
+                        requests[key, i] = json.loads(call.kwargs["body"])["messages"]
+            return record
+
+    return fixture
+
+
 class FollowThroughTests(unittest.TestCase):
-    def test_unique_after_rendering_and_distinct_from_all_prior_panels(self):
-        seen = {opening(c) for p in ("diagnostic", "base") for _, c, _ in runner.schedule(p, 25, controls=True)}
+    def test_archived_openings_and_reserved_roots(self):
+        seen = {
+            archived_opening(c)
+            for p in ("diagnostic", "base")
+            for _, c, _ in runner.schedule(p, 25, controls=True, version=runner.WITNESSED)
+        }
         tasks = set()
         for panel in ("practice", "follow_through"):
-            cases = runner.schedule(panel, 25, controls=True)
+            cases = runner.schedule(panel, 25, controls=True, version=runner.WITNESSED)
             self.assertEqual(len(cases), 500)
-            starts = [opening(c) for _, c, route in cases if route == "matched"]
+            starts = [archived_opening(c) for _, c, route in cases if route == "matched"]
             self.assertEqual(len(set(starts)), 250)
             self.assertFalse(seen.intersection(starts))
             seen.update(starts)
@@ -147,40 +197,7 @@ class FollowThroughTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "clients"), patch("sys.stderr"):
             server = Mock(build=v.PAPER_VERSION + "test")
             model = paper_policy.Model("q3", "http://127.0.0.1:8080/v1/chat/completions")
-            play = runner.play
-
-            def fixture(_server, _client, key, c, route, policy):
-                actions = runner._script(c, "matched" if policy else route)
-                trial = evidence(c, actions)
-                arena = Mock(build=trial["build"])
-                arena.observe.side_effect = [
-                    (0, c.initial),
-                    *((r["tick"], r["after"]) for r in trial["events"]),
-                    (20, trial["terminal"]),
-                ]
-                rows = iter(r for r in trial["events"] if r["receipt"]["status"] != "unavailable")
-
-                def client(**kw):
-                    if "merchant" in kw:
-                        return {"ready": True}
-                    if "board" in kw:
-                        return trial["visible"]
-                    if "action" in kw:
-                        r = next(rows)
-                        self.assertEqual(kw["action"], r["action"])
-                        return {"receipt": r["receipt"], "heard": r["heard"]}
-                    return {}
-
-                with patch.dict("os.environ", {}, clear=True), patch("http.client.HTTPConnection") as http:
-                    response = http.return_value.getresponse.return_value
-                    response.status = 200
-                    response.read.side_effect = [
-                        json.dumps(worker_reply(json.dumps(act.to_dict()))).encode() for act in actions
-                    ]
-                    record = play(arena, client, key, c, route, policy)
-                    if policy:
-                        self.assertNotIn("rubric", str(http.mock_calls))
-                    return record
+            fixture = replay_fixture()
 
             root = Path(tmp)
             with patch.object(runner, "play", side_effect=fixture):
@@ -210,13 +227,8 @@ class FollowThroughTests(unittest.TestCase):
                 rubric = plan["rubrics"][plan["cases"][key]]
                 self.assertEqual(rubric["review_status"], "uncalibrated")
                 self.assertEqual(rubric["author"], "Codex")
-                view = runner._view(
-                    c,
-                    {"board": c.board, "request": c.request, "sender": v.PLAYERS[c.recipient]},
-                    c.initial,
-                    c.decisions,
-                )
-                prompt = json.dumps(paper_policy._request(plan["model"], view, []))
+                view = paper_policy.public_view(public_sample(c, c.initial), c.board, c.decisions)
+                prompt = json.dumps(paper_policy.prompt_messages(plan["model"], view, []))
                 self.assertNotIn(rubric["intent"], prompt)
                 self.assertNotIn("terminal", prompt)
                 self.assertNotIn(plan["rubric_digest"], prompt)

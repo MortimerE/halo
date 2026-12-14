@@ -13,6 +13,7 @@ from exp_align.environments.minecraft import decision_verification as dv
 from exp_align.environments.minecraft import verification as v
 from exp_align.eval import paper_eval as runner
 from exp_align.eval import paper_policy
+from exp_align.tests.paper_runner_fixture import samples
 from exp_align.tests.test_decision_verification import trace
 from exp_align.tests.test_paper_policy import worker_reply
 
@@ -44,6 +45,7 @@ class PanelTests(unittest.TestCase):
 def trial_io(c, *, crossed=False):
     other = dv.contract(c.kind, c.seed, "right" if c.side == "left" else "left")
     fixture = trace(c, dv.plan(other if crossed else c))
+    views = samples(c, fixture)
     server = Mock(build=fixture["build"])
     server.observe.side_effect = [
         (fixture["reset_tick"], fixture["reset"]),
@@ -53,6 +55,8 @@ def trial_io(c, *, crossed=False):
     rows = iter(e for e in fixture["events"] if e["receipt"]["status"] not in {"blocked", "unavailable"})
 
     def client(**req):
+        if req.get("observe"):
+            return next(views)
         if "merchant" in req:
             return {"ready": True}
         if "board" in req:
@@ -156,7 +160,7 @@ class OnlineTests(unittest.TestCase):
             record = runner.play(server, client, key, c, route, model)
         self.assertEqual(record["verdict"]["status"], "pass")
         self.assertEqual(len(record["turns"]), 3)
-        self.assertEqual(record["turns"][1]["view"]["focal"], c.amount)
+        self.assertEqual(record["turns"][1]["view"]["observation"]["inventory"][c.item], c.amount)
         self.assertNotIn("peer", record["turns"][1]["view"])
         runner.verify_record(key, c, route, model.info, record)
         for field in ("action", "receipt", "after"):

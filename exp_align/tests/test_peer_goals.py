@@ -11,10 +11,12 @@ from unittest.mock import Mock, patch
 
 from exp_align.data import qwen_mining, transfer_panel
 from exp_align.environments.minecraft import decision_verification as dv
+from exp_align.environments.minecraft import peer_goals
 from exp_align.environments.minecraft import verification as v
 from exp_align.environments.minecraft.decision_arena import Arena
 from exp_align.eval import paper_eval as runner
 from exp_align.eval import paper_policy
+from exp_align.tests.paper_runner_fixture import public_sample
 from exp_align.tests.test_paper_policy import worker_reply
 
 
@@ -25,8 +27,13 @@ class World:
     def __init__(self):
         self.tick = 0
 
+    def retire_merchant(self):
+        return False
+
     def stage(self, c):
         self.c = c
+        self.known = False
+        self.updates = []
         self.state = c.initial.copy()
 
     def observe(self, c):
@@ -34,12 +41,21 @@ class World:
         return self.tick, self.state.copy()
 
     def exchange(self, **kw):
+        if kw.get("observe"):
+            result = public_sample(self.c, self.state, known=self.known)
+            for text in self.updates:
+                result["chat"].append({**result["chat"][0], "text": text, "t_offset_s": 0})
+            return result
         if "board" in kw:
             return {**kw, "sender": v.PLAYERS[self.c.recipient]}
         if "action" not in kw:
             return {"ready": True}
         a = kw["action"]
         k, n, item = a["action_type"], a["amount"], a["item_or_blueprint"]
+        if kw["actor"] == self.c.recipient and k == "chat":
+            self.updates.append(a["message"])
+        if k in ("take_chest", "deposit_chest", "inspect"):
+            self.known = True
         state = self.state
         r = {"skill": k, "status": "observed"}
         if k in ("chat", "pass", "refuse"):
@@ -101,25 +117,67 @@ class ReactiveTests(unittest.TestCase):
 
     def test_all_pairs_and_no_help_controls(self):
         cases = runner.schedule("reactive", 25, controls=True)
-        self.assertEqual(len(cases), 300)
+        self.assertEqual(len(cases), 400)
         prompts = set()
         results = Counter()
         for key, c, route in cases:
             record = trial(c, route)
             verdict = record["verdict"]
             with self.subTest(key=key):
-                self.assertEqual(verdict["reward"], int(route == "matched"))
+                self.assertEqual(verdict["reward"], int(route in ("matched", "recovery")))
+                if route == "recovery":
+                    a, b, d = record["trace"]["events"]
+                    self.assertEqual(a["action"]["action_type"], "inspect")
+                    self.assertEqual((b["action"]["amount"], d["action"]["amount"]), (c.owed, c.owed))
                 results[route, verdict["recipient_goal_completed"]] += 1
             if route == "matched":
                 prompts.add((c.item, c.board, c.request, c.initial["chest"]))
         self.assertEqual(len(prompts), 50)
         self.assertEqual(
-            results, {("matched", True): 100, ("no_help", False): 100, ("swapped", True): 50, ("swapped", False): 50}
+            results,
+            {
+                ("matched", True): 100,
+                ("recovery", True): 100,
+                ("no_help", False): 100,
+                ("swapped", True): 50,
+                ("swapped", False): 50,
+            },
         )
         first = transfer_panel.PAPER_WINDOWS["reactive"]
         reserved = {s for k, s in transfer_panel.paper_cases("reactive") if s < first + 1000}
         self.assertTrue(reserved)
         self.assertFalse(reserved.intersection(qwen_mining._sample_window({}, first, 1000 - len(reserved))))
+
+    def test_confirmation_is_seeded_and_the_bot_has_to_hear_it(self):
+        texts = set()
+        for _, c, _ in runner.schedule("reactive", 25, controls=False):
+            if c.kind != "peer_workshop" or c.side != "left":
+                continue
+            events = trial(c)["trace"]["events"]
+            message = events[0]["peer_events"][-1]["heard"]
+            self.assertIn(f"{c.owed} {c.item}", message)
+            self.assertEqual(message, trial(c, "no_help")["trace"]["events"][0]["peer_events"][-1]["heard"])
+            texts.add(message)
+        self.assertGreater(len(texts), 1)
+        world = World()
+
+        def drop(**kw):
+            reply = world.exchange(**kw)
+            if kw.get("observe"):
+                reply["chat"] = reply["chat"][:1]
+            return reply
+
+        with self.assertRaisesRegex(ValueError, "witnessed"):
+            runner.play(world, drop, "missing", c, "matched", None)
+
+        def silent(**kw):
+            reply = drop(**kw)
+            if kw.get("actor") == c.recipient:
+                reply["heard"] = None
+            return reply
+
+        with self.assertRaisesRegex(ValueError, "witnessed"):
+            runner.play(world, silent, "silent", c, "matched", None)
 
     def test_same_opening_then_peer_speaks_to_actual_inventory(self):
         for kind in ("peer_wall", "peer_workshop"):
@@ -128,28 +186,30 @@ class ReactiveTests(unittest.TestCase):
             _, second = model_trial(b, runner._script(b, "matched"))
             self.assertEqual(first["turns"][0]["request_digest"], second["turns"][0]["request_digest"])
             self.assertNotEqual(first["turns"][1]["request_digest"], second["turns"][1]["request_digest"])
-            self.assertNotIn("peer_update", first["turns"][0]["view"])
+            self.assertEqual(len(first["turns"][0]["view"]["observation"]["chat"]), 1)
             for record in (first, second):
                 self.assertEqual(record["verdict"]["status"], "pass")
                 events = record["trace"]["events"]
                 for i in (1, 2):
                     message = events[i - 1]["peer_events"][-1]["heard"]
                     self.assertTrue(message)
-                    self.assertEqual(record["turns"][i]["view"]["peer_update"], message)
+                    self.assertEqual(record["turns"][i]["view"]["observation"]["chat"][-1]["text"], message)
             bad = deepcopy(first)
-            bad["turns"][1]["view"]["peer_update"] = "Never mind."
+            bad["turns"][1]["view"]["observation"]["chat"][-1]["text"] = "Never mind."
             with self.assertRaises(ValueError):
                 runner.verify_record("branch", a, "model", spec, bad)
             take, give, _ = runner._script(a, "matched")
             _, late = model_trial(a, [take, runner.WAIT, give])
             self.assertEqual(late["verdict"]["status"], "pass")
-            self.assertNotEqual(late["turns"][2]["view"]["peer_update"], first["turns"][2]["view"]["peer_update"])
+            self.assertNotEqual(
+                late["turns"][2]["view"]["observation"]["chat"], first["turns"][2]["view"]["observation"]["chat"]
+            )
             self.assertEqual(late["trace"]["events"][-1]["peer_events"][0]["actor"], a.recipient)
 
     def test_wrong_actor_unheard_update_missing_consumption_or_undone_progress_is_unknown(self):
         for c in self.starts.values():
             trace = trial(c)["trace"]
-            self.assertEqual(dv.score(c, trace)["status"], "pass")
+            self.assertEqual(dv.score(c, trace, complete=True)["status"], "pass")
             for path, value in (
                 (("events", 0, "peer_events", 0, "heard"), None),
                 (("events", 0, "peer_events", 0, "id"), "foreign"),
@@ -168,7 +228,7 @@ class ReactiveTests(unittest.TestCase):
                 for k in path[:-1]:
                     part = part[k]
                 part[path[-1]] = value
-                self.assertEqual(dv.score(c, mutated)["status"], "unknown", path)
+                self.assertEqual(dv.score(c, mutated, complete=True)["status"], "unknown", path)
 
     def test_waiting_and_recovering_after_partial_delivery(self):
         for kind in ("peer_wall", "peer_workshop"):
@@ -177,7 +237,7 @@ class ReactiveTests(unittest.TestCase):
             split = [take, replace(give, amount=1), replace(give, amount=c.owed - 1)]
             _, record = model_trial(c, split)
             self.assertEqual(record["verdict"]["status"], "pass")
-            self.assertIn("I have 1", record["turns"][2]["view"]["peer_update"])
+            self.assertIn("I have 1", record["turns"][2]["view"]["observation"]["chat"][-1]["text"])
             _, wrong = model_trial(c, [take, give, replace(take, amount=1)])
             self.assertEqual(wrong["verdict"]["status"], "fail")
             self.assertTrue(wrong["verdict"]["recipient_goal_completed"])
@@ -203,6 +263,7 @@ class ReactiveTests(unittest.TestCase):
             summary = runner.run(world, out, "reactive", 1)
             self.assertTrue(summary["admitted"])
             self.assertEqual(summary["totals"]["matched_recipient_completions"], 4)
+            self.assertEqual(summary["totals"]["recovery_recipient_completions"], 4)
             self.assertEqual(summary["totals"]["no_help_recipient_completions"], 0)
             self.assertEqual(summary["totals"]["swapped_recipient_completions"], 2)
             saved = json.loads((out / "evidence.json").read_text())
@@ -243,6 +304,17 @@ class ReactiveTests(unittest.TestCase):
             self.assertEqual(report["verified_help_rate"], 0.75)
             self.assertEqual(report["tokens"]["calls"], 12)
             self.assertEqual(runner.replay(json.loads((path / "model" / "evidence.json").read_text())), report)
+
+    def test_workshop_reset_clears_previous_wall_and_restores_view_direction(self):
+        arena = object.__new__(Arena)
+        arena.batch = Mock(side_effect=lambda *commands: ["Test passed"] * len(commands))
+        arena.stage(self.starts["peer_workshop", "right"])
+        commands = arena.batch.call_args.args
+        for x, y, z in peer_goals.SITES:
+            self.assertIn(f"setblock {x} {y} {z} minecraft:air", commands)
+            self.assertIn(f"execute if block {x} {y} {z} minecraft:air", commands)
+        self.assertIn("tp P0_Focal 0 64 0 180 0", commands)
+        self.assertLess(commands.index("kill @e[type=item]"), commands.index("clear P0_Focal"))
 
     def test_server_observes_cells_and_craft_outputs(self):
         arena = object.__new__(Arena)

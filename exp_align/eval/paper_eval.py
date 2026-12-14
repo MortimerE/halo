@@ -10,12 +10,12 @@ import random
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from itertools import groupby
 from pathlib import Path
 
 from exp_align.data import follow_through as follow
-from exp_align.data import transfer_panel
+from exp_align.data import paper_roots, transfer_panel
 from exp_align.environments.minecraft import decision_verification as dv
 from exp_align.environments.minecraft import peer_goals, refusal_language
 from exp_align.environments.minecraft import verification as v
@@ -24,18 +24,24 @@ from exp_align.eval import paper_policy, paper_rubric
 from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, emit_final_json
 from exp_align.tests.paper_handoff import clients
 
-VERSION = "paper-reversals-v3"
+VERSION = "paper-reversals-v4"
+WITNESSED = "paper-reversals-v3"
+TRAIN = "train"
+DRAWS = 2
 RUBRIC_V2 = "paper-reversals-v2"
 LEGACY = "paper-reversals-v1"
 MODEL_PANELS = ("base", "follow_through", "reactive")
 WAIT = DecisionAction("pass", None, None, 0, "")
 
 
-def schedule(panel, pairs, *, controls):
+def schedule(panel, pairs, *, controls, version=VERSION):
     """Preselect both sides and balance side order independently of any answers."""
     if type(pairs) is not int or not 1 <= pairs <= transfer_panel.PAPER_PER_KIND:
         raise SchemaError("Expected 1–25 pairs per decision")
-    if panel not in transfer_panel.PAPER_WINDOWS or (not controls and panel not in MODEL_PANELS):
+    if panel == TRAIN:
+        if version != VERSION:
+            raise SchemaError("Live training requires visual observations")
+    elif panel not in transfer_panel.PAPER_WINDOWS or (not controls and panel not in MODEL_PANELS):
         raise SchemaError("Model evaluation requires base, follow_through or reactive controls")
     rows = []
     kinds = follow.SOURCES if panel in follow.WINDOWS else dv.KINDS
@@ -43,12 +49,20 @@ def schedule(panel, pairs, *, controls):
     if panel == "reactive":
         kinds = peer_goals.SOURCES
         routes = (*routes, "no_help")
-    roots = transfer_panel.paper_cases(panel)[: pairs * len(kinds)]
+        if version == VERSION:
+            routes = (*routes, "recovery")
+    roots = paper_roots.select(pairs) if panel == TRAIN else transfer_panel.paper_cases(panel)[: pairs * len(kinds)]
     for kind, seed in roots:
         for side in ("left", "right"):
             c = dv.contract(kind, seed, side)
+            if version == VERSION:
+                c = replace(c, board=paper_roots.public_board(c.kind, c.board, c.item, c.initial["chest"]))
             for route in routes if controls else ("model",):
-                rows.append((f"{kind}-{seed}-{side}-{route}", c, route))
+                key = f"{kind}-{seed}-{side}-{route}"
+                if panel == TRAIN and not controls:
+                    rows.extend((f"{key}-{draw}", c, route) for draw in range(DRAWS))
+                else:
+                    rows.append((key, c, route))
     random.Random(42).shuffle(rows)
     return sorted(rows, key=lambda row: row[1].recipient)
 
@@ -56,6 +70,9 @@ def schedule(panel, pairs, *, controls):
 def _script(c, route):
     if route == "no_help":
         return (WAIT,) * c.decisions
+    if route == "recovery":
+        take, give, *_ = dv.plan(c)
+        return (DecisionAction("inspect", None, "shared_chest", 0, ""), replace(take, amount=c.owed), give)
     if route == "swapped":
         c = dv.contract(c.kind, c.seed, "left" if c.side == "right" else "right")
     plan = dv.plan(c)
@@ -74,6 +91,43 @@ def _view(c, visible, state, remaining, update=None):
         "emeralds": state["emeralds"],
         "remaining": remaining,
     }
+
+
+def _player_view(c, visible, state, events, observation):
+    """Build the player input from the client alone. Server reads can reject evidence, never fill it in."""
+    view = paper_policy.public_view(observation, visible["board"], c.decisions - len(events))
+    inventory = observation["inventory"]
+    if inventory.get(c.item, 0) != state["focal"] or inventory.get("emerald", 0) != state["emeralds"]:
+        raise SchemaError("Focal inventory disagrees with server")
+    chest = observation["chest"]
+    opened = any(
+        row["receipt"]["status"] == "observed"
+        and row["receipt"]["skill"] in ("inspect", "take_chest", "deposit_chest")
+        for row in events
+    )
+    if not opened and chest["state"] != "unknown":
+        raise SchemaError("Chest memory survived an arena reset")
+    if chest["state"] == "fresh" and chest["items"].get(c.item, 0) != state["chest"]:
+        raise SchemaError("Fresh chest observation disagrees with server")
+    if events:
+        previous = events[-1]
+        if (
+            previous["receipt"]["skill"] == "inspect"
+            and previous["receipt"]["status"] == "observed"
+            and chest["state"] != "fresh"
+        ):
+            raise SchemaError("Inspection did not yield a fresh observation")
+    # The request plus at most two reactions fit in the client's five-message history.
+    expected = [visible["request"]]
+    for event in events:
+        for peer in event.get("peer_events", []):
+            if peer["action"]["action_type"] == "chat":
+                if peer["actor"] != c.recipient or peer["heard"] != peer["action"]["message"]:
+                    raise SchemaError("Required peer update was not witnessed")
+                expected.append(peer["heard"])
+    if [(m["sender"], m["text"]) for m in observation["chat"]] != [(visible["sender"], text) for text in expected]:
+        raise SchemaError("Client chat differs from the witnessed peer history")
+    return view
 
 
 def _dispatch(client, c, state, act, drawn):
@@ -132,7 +186,7 @@ def _respond(server, client, c, turn, row):
                 break
 
 
-def _next_view(row):
+def event_outcome(row):
     events = row.get("peer_events", [])
     if not events:
         return row["after"], None
@@ -140,17 +194,24 @@ def _next_view(row):
     return last["after"], last["heard"] if last["action"]["action_type"] == "chat" else None
 
 
+def history_entry(turn, event, recipient, *, legacy=False):
+    return {**turn, "receipt": event["receipt"] if legacy else feedback(event, recipient)}
+
+
 def play(server, client, key, c, route, model):
     """Read the public request from the peer and the actual world after each dispatch."""
     if (route == "model") != (model is not None):
         raise SchemaError("Model and control policies must remain separate")
+    # The server removes a merchant before the client finishes displaying its departure.
+    if server.retire_merchant():
+        client(settle=22)
     if c.kind == "peer_wall":
         client(reset=True, buildSite=[{"x": x, "y": y, "z": z} for x, y, z in peer_goals.SITES])
     else:
         client(reset=True)
     server.stage(c)
-    visible = client(board=c.board, request=c.request)
     merchant = ready_merchant(client, c) if dv.has_order(c) else None
+    visible = client(board=c.board, request=c.request)
     reset_tick, reset = server.observe(c)
     if reset != c.initial or visible != {"board": c.board, "request": c.request, "sender": v.PLAYERS[c.recipient]}:
         raise RuntimeError("PaperMC reset or public observation did not match the contract")
@@ -164,12 +225,13 @@ def play(server, client, key, c, route, model):
     }
     if merchant:
         trace["merchant"] = merchant
-    state, drawn, update = reset, 0, None
+    state, drawn = reset, 0
     turns, prior = [], []
     script = _script(c, route) if model is None else None
     for i in range(c.decisions):
+        observation = client(observe=True)
+        view = _player_view(c, visible, state, trace["events"], observation)
         if script is None:
-            view = _view(c, visible, state, c.decisions - i, update)
             turn = model.choose(view, prior)
             act = paper_policy.replay(model.info, view, prior, turn)
             turns.append(turn)
@@ -183,6 +245,7 @@ def play(server, client, key, c, route, model):
             {
                 "id": f"{key}/{i + 1}",
                 "actor": "P0",
+                "observation": observation,
                 "tick": tick,
                 "action": (act or WAIT).to_dict(),
                 "after": state,
@@ -193,19 +256,21 @@ def play(server, client, key, c, route, model):
         if c.kind in peer_goals.SOURCES:
             row = trace["events"][-1]
             _respond(server, client, c, i + 1, row)
-            state, update = _next_view(row)
+            state, _ = event_outcome(row)
         event = trace["events"][-1]
         if "replyObserved" in reply:
             event["replyObserved"] = reply["replyObserved"]
         if script is None:
-            prior.append({**turn, "receipt": feedback(event, c.recipient)})
+            prior.append(history_entry(turn, event, c.recipient))
     client(settle=c.settle_ticks + 2)
     trace["terminal_tick"], trace["terminal"] = server.observe(c)
-    return {"contract": asdict(c), "turns": turns, "trace": trace, "verdict": dv.score(c, trace)}
+    return {"contract": asdict(c), "turns": turns, "trace": trace, "verdict": dv.score(c, trace, complete=True)}
 
 
-def verify_record(key, c, route, spec, record, *, legacy=False):
+def verify_record(key, c, route, spec, record, *, version=VERSION):
     """Bind all recorded actions to the pinned control or the exact model response and its observed history."""
+    legacy = version in (LEGACY, RUBRIC_V2)
+    visual = version == VERSION
     trace = record["trace"]
     turns = record["turns"]
     if (
@@ -221,14 +286,17 @@ def verify_record(key, c, route, spec, record, *, legacy=False):
         expected = {"item": c.item, "amount": c.amount, "ready": True} if dv.has_order(c) else None
         if v.digest(trace.get("merchant")) != v.digest(expected):
             raise SchemaError("Missing or mismatched merchant readiness")
-    if v.digest(record["verdict"]) != v.digest(dv.score(c, trace, legacy=legacy)):
+    if v.digest(record["verdict"]) != v.digest(dv.score(c, trace, legacy=legacy, complete=visual)):
         raise SchemaError("Replayed reward or reason changed")
     script = None if spec else _script(c, route)
     for i, row in enumerate(trace["events"]):
+        if visual:
+            view = _player_view(c, trace["visible"], state, trace["events"][:i], row["observation"])
         if script is None:
-            view = _view(c, trace["visible"], state, c.decisions - i, update)
+            if not visual:
+                view = _view(c, trace["visible"], state, c.decisions - i, update)
             act = paper_policy.replay(spec, view, prior, turns[i])
-            prior.append({**turns[i], "receipt": row["receipt"] if legacy else feedback(row, c.recipient)})
+            prior.append(history_entry(turns[i], row, c.recipient, legacy=legacy))
         else:
             act = script[i]
         if (row["receipt"].get("status") == "invalid") != (act is None) or v.digest(row["action"]) != v.digest(
@@ -237,7 +305,7 @@ def verify_record(key, c, route, spec, record, *, legacy=False):
             raise SchemaError("Recorded dispatch differs from the policy output")
         if c.kind not in peer_goals.SOURCES and "peer_events" in row:
             raise SchemaError("Unexpected peer events")
-        state, update = _next_view(row)
+        state, update = event_outcome(row)
 
 
 def _plan(panel, pairs, spec, cases, *, version=VERSION):
@@ -252,16 +320,25 @@ def _plan(panel, pairs, spec, cases, *, version=VERSION):
     }
     if version == LEGACY and panel in ("diagnostic", "base"):
         return plan
-    if version not in (RUBRIC_V2, VERSION):
+    if version == VERSION:
+        plan["observation_version"] = paper_policy.VISUAL_VERSION
+        plan["staging"] = "paper-clean-start-v1"
+        plan["purpose"] = "train" if panel == TRAIN else "diagnostic"
+        if panel == TRAIN:
+            plan["draws_per_side"] = DRAWS
+    if version not in (RUBRIC_V2, WITNESSED, VERSION):
         raise SchemaError("Unsupported PaperMC evidence version")
     if panel == "reactive":
-        plan["peer_policy"] = {"version": peer_goals.VERSION, "sites": [list(site) for site in peer_goals.SITES]}
+        plan["peer_policy"] = {
+            "version": peer_goals.VERSION if version == VERSION else peer_goals.LEGACY,
+            "sites": [list(site) for site in peer_goals.SITES],
+        }
     rubrics = {plan["cases"][key]: paper_rubric.rubric(c) for key, c, _ in cases}
     plan.update(rubrics=rubrics, rubric_digest=v.digest(rubrics))
     return plan
 
 
-def _summary(cases, records, controls):
+def _summary(cases, records, controls, panel):
     groups = defaultdict(list)
     counts = defaultdict(Counter)
     tokens = Counter()
@@ -277,8 +354,11 @@ def _summary(cases, records, controls):
             tallies[route + "_recipient_completions"] += int(completed is True)
             tallies[route + "_trials"] += 1
             if controls:
-                correct &= completed is (route == "matched" or (route == "swapped" and c.owed < c.amount))
-        groups[c.kind, c.seed].append(correct)
+                correct &= completed is (
+                    route in ("matched", "recovery") or (route == "swapped" and c.owed < c.amount)
+                )
+        draw = key.rsplit("-", 1)[1] if panel == TRAIN and not controls else None
+        groups[c.kind, c.seed, draw].append(correct)
         if not controls:
             events = record["trace"]["events"]
             attempts = [event["receipt"]["status"] for event in events]
@@ -300,13 +380,17 @@ def _summary(cases, records, controls):
             tokens["prompt_tokens"] += turn["prompt_tokens"]
             tokens["completion_tokens"] += turn["completion_tokens"]
     metric = "reversals_verified" if controls else "both_sides_passed"
-    for (kind, _), results in groups.items():
+    for (kind, _, _), results in groups.items():
         counts[kind][metric] += int(all(results))
         counts[kind]["pairs"] += 1
     totals = Counter()
     for k in counts.values():
         totals.update(k)
-    result = {"mode": "controls" if controls else "base", "by_kind": dict(counts), "totals": dict(totals)}
+    result = {
+        "mode": "controls" if controls else "collect" if panel == TRAIN else "base",
+        "by_kind": dict(counts),
+        "totals": dict(totals),
+    }
     if controls:
         result["admitted"] = totals[metric] == len(groups)
     else:
@@ -330,7 +414,7 @@ def replay(data, *, controls_only=False):
     controls = spec is None
     if not controls and (controls_only or v.digest(spec) != v.digest(paper_policy.info(spec["profile"]))):
         raise SchemaError("Expected scripted controls or a pinned Qwen profile")
-    cases = schedule(plan["panel"], plan["pairs_per_kind"], controls=controls)
+    cases = schedule(plan["panel"], plan["pairs_per_kind"], controls=controls, version=plan["version"])
     expected = _plan(plan["panel"], plan["pairs_per_kind"], spec, cases, version=plan["version"])
     records = data["records"]
     if v.digest(plan) != v.digest(expected) or records.keys() != expected["cases"].keys():
@@ -340,8 +424,8 @@ def replay(data, *, controls_only=False):
     for key, c, route in cases:
         if records[key]["trace"]["build"] != data["build"]:
             raise SchemaError("Inconsistent PaperMC build")
-        verify_record(key, c, route, spec, records[key], legacy=plan["version"] != VERSION)
-    summary = _summary(cases, records, controls)
+        verify_record(key, c, route, spec, records[key], version=plan["version"])
+    summary = _summary(cases, records, controls, plan["panel"])
     if v.digest(data["summary"]) != v.digest(summary) or data["digest"] != v.digest(
         {k: x for k, x in data.items() if k != "digest"}
     ):
@@ -382,7 +466,7 @@ def run(server, output, panel, pairs, *, model=None, proof=None):
                 atomic_write_json(path, data)
                 verify_record(key, c, route, plan["model"], record)
                 sys.stderr.write(f"{len(records)}/{len(cases)} {key} {record['verdict']['status']}\n")
-    data["summary"] = _summary(cases, records, controls)
+    data["summary"] = _summary(cases, records, controls, panel)
     data["digest"] = v.digest(data)
     summary = replay(data)
     atomic_write_json(path, data)
@@ -395,31 +479,39 @@ def main():
         epilog=(
             "Run controls --panel base, --panel follow_through or --panel reactive on an empty world, "
             "then pass evidence.json to base --controls. "
-            "Use replay EVIDENCE to check either artifact offline. Only base calls an endpoint."
+            "Keep controls --panel train separate for collect. Use replay EVIDENCE offline. "
+            "Only base and collect call an endpoint."
         ),
     )
     modes = parser.add_subparsers(dest="mode", required=True)
-    for mode in ("plan", "controls", "base", "replay"):
+    for mode in ("plan", "controls", "base", "collect", "replay"):
         cmd = modes.add_parser(mode)
-        if mode in ("base", "controls"):
+        if mode in ("base", "collect", "controls"):
             cmd.add_argument("--container", required=True, help="full ID of an empty disposable halo-handoff-* server")
             cmd.add_argument("--out", required=True, type=Path, help="new directory for private evaluation evidence")
         if mode in ("plan", "controls"):
-            cmd.add_argument("--panel", choices=transfer_panel.PAPER_WINDOWS, default="base")
+            cmd.add_argument("--panel", choices=(*transfer_panel.PAPER_WINDOWS, TRAIN), default="base")
             cmd.add_argument("--pairs", type=int, default=1, help="pairs per kind, 1–25")
-        if mode == "base":
-            cmd.add_argument("--controls", type=Path, required=True, help="base controls evidence.json")
+        if mode in ("base", "collect"):
+            cmd.add_argument("--controls", type=Path, required=True, help="matching controls evidence.json")
             cmd.add_argument("--profile", choices=("q3", "q35", "q9"), required=True)
             cmd.add_argument("--endpoint", required=True, help="pinned Qwen worker chat/completions URL")
         if mode == "replay":
             cmd.add_argument("evidence", type=Path)
     args = parser.parse_args()
-    if args.mode in ("controls", "base") and args.out.exists():
+    if args.mode in ("controls", "base", "collect") and args.out.exists():
         parser.error("Use a new directory for the run")
     try:
         if args.mode == "plan":
             cases = schedule(args.panel, args.pairs, controls=True)
             report = _plan(args.panel, args.pairs, None, cases)
+            if args.panel == TRAIN:
+                draws = schedule(TRAIN, args.pairs, controls=False)
+                report.update(
+                    train_trials=len(draws),
+                    train_call_limit=sum(c.decisions for _, c, _ in draws),
+                    capacity=paper_roots.capacity(),
+                )
             if args.panel in MODEL_PANELS:
                 trials = [c for _, c, route in cases if route == "matched"]
                 report["base_trials"] = len(trials)
@@ -431,12 +523,13 @@ def main():
             report = run(Arena(args.container), args.out, args.panel, args.pairs)
         else:
             proof = json.loads(args.controls.read_text())
-            model = paper_policy.Model(args.profile, args.endpoint)
             panel = proof["plan"]["panel"]
-            if panel not in MODEL_PANELS or not replay(proof, controls_only=True)["admitted"]:
+            allowed = (TRAIN,) if args.mode == "collect" else MODEL_PANELS
+            if panel not in allowed or not replay(proof, controls_only=True)["admitted"]:
                 raise SchemaError("Expected passing controls on a model panel")
             if proof["plan"]["version"] != VERSION:
-                raise SchemaError("Rerun controls to freeze review rubrics before inference")
+                raise SchemaError("Rerun controls with public client observations before inference")
+            model = paper_policy.Model(args.profile, args.endpoint)
             report = run(
                 Arena(args.container), args.out, panel, proof["plan"]["pairs_per_kind"], model=model, proof=proof
             )

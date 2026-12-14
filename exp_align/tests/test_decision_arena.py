@@ -25,10 +25,12 @@ class ArenaTests(unittest.TestCase):
         self.arena.batch = Mock(side_effect=lambda *cmds: ["Test passed"] * len(cmds))
 
     def test_order_reset_rechecks_offer_and_removes_prior_trader(self):
+        self.assertTrue(self.arena.retire_merchant())
+        self.assertIn("kill @e[type=minecraft:villager]", self.arena.batch.call_args.args)
         self.arena.stage(contract())
         posted = self.arena.batch.call_args.args
         self.assertIn("give P0_Focal minecraft:paper 25", posted)
-        self.assertTrue(any("kill @e[type=minecraft:villager" in cmd for cmd in posted))
+        self.assertFalse(any("kill @e[type=minecraft:villager" in cmd for cmd in posted))
         self.assertFalse(any("item replace block" in cmd for cmd in posted))
         summon = next(c for c in posted if c.startswith("summon minecraft:villager"))
         check = next(c for c in posted if "Offers.Recipes" in c)
@@ -39,6 +41,14 @@ class ArenaTests(unittest.TestCase):
         empty = self.arena.batch.call_args.args
         self.assertFalse(any(c.startswith("summon") for c in empty))
         self.assertTrue(any("unless entity @e[type=minecraft:villager" in c for c in empty))
+
+    def test_empty_arena_skips_merchant_delay_and_unreadable_state_stops_run(self):
+        self.arena.batch.side_effect = None
+        self.arena.batch.return_value = ["Test failed", "No entity was found"]
+        self.assertFalse(self.arena.retire_merchant())
+        self.arena.batch.return_value = ["Unexpected", "No entity was found"]
+        with self.assertRaises(RuntimeError):
+            self.arena.retire_merchant()
 
     def test_failed_offer_or_chest_readback_blocks_play(self):
         for condition in ("Offers.Recipes", "if block 0 64 -2", "unless entity @e[type=minecraft:villager"):

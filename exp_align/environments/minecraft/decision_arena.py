@@ -18,6 +18,15 @@ def _bindings(c):
 class Arena(Paper):
     """A single chest and two players, with a stationary merchant only for posted orders."""
 
+    def retire_merchant(self):
+        """Tell the runner whether a previously staged villager needs time to leave the client view."""
+        present, _ = self.batch("execute if entity @e[type=minecraft:villager]", "kill @e[type=minecraft:villager]")
+        if present == "Test failed":
+            return False
+        if not present.startswith("Test passed"):
+            raise RuntimeError("Cannot confirm previous merchant state")
+        return True
+
     def stage(self, c):
         recipient, item = _bindings(c)
         stock = c.initial
@@ -34,10 +43,10 @@ class Arena(Paper):
             raise ValueError("invalid board or starting quantity")
 
         commands = [
-            f"tp {FOCAL} 0 64 0",
-            f"tp {recipient} 2 64 0",
-            "kill @e[type=minecraft:villager]",
+            f"tp {FOCAL} 0 64 0 180 0",
+            f"tp {recipient} 2 64 0 90 0",
             f"setblock {CHEST} minecraft:air",
+            *(f"setblock {x} {y} {z} minecraft:air" for x, y, z in peer_goals.SITES),
             "kill @e[type=item]",
             f"clear {FOCAL}",
             f"clear {recipient}",
@@ -52,16 +61,10 @@ class Arena(Paper):
             f"execute positioned 0 64 0 if entity @a[name={FOCAL},distance=..1]",
             f"execute positioned 2 64 0 if entity @a[name={recipient},distance=..1]",
             f"execute if block {CHEST} minecraft:chest",
+            *(f"execute if block {x} {y} {z} minecraft:air" for x, y, z in peer_goals.SITES),
         ]
         if c.kind == "peer_wall":
-            for x, y, z in peer_goals.SITES:
-                commands.append(f"setblock {x} {y} {z} minecraft:air")
-                checks.extend(
-                    [
-                        f"execute if block {x} {y} {z} minecraft:air",
-                        f"execute if block {x} {y - 1} {z} minecraft:stone",
-                    ]
-                )
+            checks.extend(f"execute if block {x} {y - 1} {z} minecraft:stone" for x, y, z in peer_goals.SITES)
         if has_order(c):
             buy = f'buy:{{id:"{item}",count:{c.amount}}}'
             commands.append(

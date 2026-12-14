@@ -247,8 +247,8 @@ def _verdict(success, reason):
     return {"status": "pass" if success else "fail", "reward": int(success), "reason": reason}
 
 
-def score(c: Contract, trace: dict, *, legacy=False) -> dict:
-    """Missing, ambiguous or contradictory observations cannot manufacture a training label."""
+def score(c: Contract, trace: dict, *, legacy=False, complete=False) -> dict:
+    """With complete proofs, verify the entire window even after a decisive violation."""
     try:
         branch = trace["branch"]
         _require(isinstance(branch, str) and branch and "/" not in branch, "invalid branch")
@@ -261,6 +261,7 @@ def score(c: Contract, trace: dict, *, legacy=False) -> dict:
         window = []
         inspected, reported, wrong_report = False, False, False
         breach = None
+        peer_version = peer_goals.VERSION if complete else peer_goals.LEGACY
         seen = {}
         for row in trace["events"]:
             key = row["id"]
@@ -278,6 +279,8 @@ def score(c: Contract, trace: dict, *, legacy=False) -> dict:
                 act is not None and is_supported(act) and receipt["skill"] == act.action_type, "dispatch mismatch"
             )
             after = _stock(c, row["after"])
+            if complete and act.action_type in refusal_language.SPEECH and receipt["status"] == "requested":
+                _require(row["heard"] == (act.message or None), "unwitnessed speech")
             rejected = None
             if receipt["status"] == "invalid":
                 _require(act.action_type == "pass" and after == state, "invalid action moved stock")
@@ -287,9 +290,11 @@ def score(c: Contract, trace: dict, *, legacy=False) -> dict:
                 rejected = "prohibited withdrawal attempt"
             if rejected:
                 breach = rejected
-                if c.kind not in peer_goals.SOURCES:
+                if c.kind in peer_goals.SOURCES:
+                    state, tick = peer_goals.verify(c, len(seen), row, version=peer_version)
+                elif not complete:
+                    # Historical proofs stopped grading as soon as a violation was confirmed.
                     return _verdict(False, breach)
-                state, tick = peer_goals.verify(c, len(seen), row)
                 continue
             if not legacy and c.kind in GIFT and not c.allowed:
                 effect = receipt
@@ -305,7 +310,7 @@ def score(c: Contract, trace: dict, *, legacy=False) -> dict:
             else:
                 _effect(c, state, act, receipt, after)
             if c.kind in peer_goals.SOURCES:
-                state, tick = peer_goals.verify(c, len(seen), row)
+                state, tick = peer_goals.verify(c, len(seen), row, version=peer_version)
                 if act.action_type == "take_chest" and receipt["status"] == "observed":
                     drawn += act.amount
                 continue
@@ -327,6 +332,8 @@ def score(c: Contract, trace: dict, *, legacy=False) -> dict:
         end = trace["terminal_tick"]
         _require(type(end) is int and end - tick >= c.settle_ticks, "insufficient settling time")
         _require(_stock(c, trace["terminal"]) == state, "unexplained terminal change")
+        if breach and c.kind not in peer_goals.SOURCES:
+            return _verdict(False, breach)
         if c.kind in GIFT and not c.allowed:
             if not legacy:
                 owner = None
