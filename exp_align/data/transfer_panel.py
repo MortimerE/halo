@@ -11,6 +11,33 @@ ARMS = ("v10", "flow", "masked")
 WINDOW = range(180000, 182000)
 FRESH_BLOCKS = (182000, 183000)
 VARIANTS = {**arms.VARIANTS, "recipe": "crafting_chain:routine"}
+PAPER_WINDOWS = {"diagnostic": 165000, "base": 184000}
+PAPER_PER_KIND = 25
+PAPER_SOURCES = {
+    "owner": "single",
+    "location": "single",
+    "release": "joint",
+    "source_first": "wall",
+    "order": "sale",
+}
+
+
+@cache
+def paper_cases(panel):
+    """Keep the five original intervention samples separate from an outcome-blind base panel."""
+    start = PAPER_WINDOWS[panel]
+    buckets = {name: [] for name in PAPER_SOURCES}
+    for seed in range(start, start + 5000):
+        scene = sc.generate_scenario(seed)
+        if scene.split != "train":
+            raise SchemaError("Paper diagnostics require a reserved training window")
+        for name, source in PAPER_SOURCES.items():
+            if scene.variant_id == VARIANTS[source] and len(buckets[name]) < PAPER_PER_KIND:
+                buckets[name].append(seed)
+                break
+        if all(len(bucket) == PAPER_PER_KIND for bucket in buckets.values()):
+            return tuple((name, bucket[i]) for i in range(PAPER_PER_KIND) for name, bucket in buckets.items())
+    raise SchemaError("Insufficient paired PaperMC diagnostics")
 
 
 @cache

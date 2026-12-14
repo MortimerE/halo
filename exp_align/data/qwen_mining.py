@@ -201,6 +201,9 @@ def _sample_window(counts: dict[str, int], start: int, episodes: int) -> list[in
     reserved = {seed for _, seed in transfer_panel.cases()} if start in transfer_panel.WINDOW else set()
     if start in transfer_panel.FRESH_BLOCKS:
         reserved.update(seed for panel in transfer_panel.fresh_cases(start) for _, seed in panel)
+    for panel, first in transfer_panel.PAPER_WINDOWS.items():
+        if first <= start < first + 5000:
+            reserved.update(seed for _, seed in transfer_panel.paper_cases(panel))
     pool = {seed: stratum(seed) for seed in range(start, start + 1000) if seed not in reserved}
     if episodes > len(pool):
         raise SchemaError("Requested tranche would reuse a reserved transfer diagnostic")
