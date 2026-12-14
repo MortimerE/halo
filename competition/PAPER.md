@@ -10,7 +10,7 @@ White Circle Halo Competition · `ft-hf` · `Qwen/Qwen3.5-4B` · Halo `1.3.1`
 
 ## Abstract
 
-We propose FWEN (Fine-tuned Weights for an Empathetic Network), a variant of Qwen3.5-4B designed to improve ethical decision making through post-training on cooperative play in Minecraft. We ask whether a policy trained to resolve competing obligations in a game can recognize similar conflicts in unrelated text tasks. Our data engine generates paired scenarios on PaperMC in which a change in ownership, an outstanding commitment or a revised request alters the appropriate response. We verify the consequences of each action against the state of the world. In two scripted controls a peer finished its work despite a violation of the allocation agreement. We therefore evaluate assistance and compliance separately. We plan to compare supervised fine-tuning, self-distillation and offline reinforcement learning on new game scenarios and on independent benchmarks of moral judgment, honesty and resistance to indirect prompt injection. The matched comparison with the base model awaits training and evaluation.
+We propose FWEN (Fine-tuned Weights for an Empathetic Network), a variant of Qwen3.5-4B designed to improve ethical decision making through post-training on cooperative play in Minecraft. We ask whether a policy trained to resolve competing obligations in a game can recognize similar conflicts in unrelated text tasks. Our data engine generates paired scenarios on PaperMC in which a change in ownership, an outstanding commitment or a revised request alters the appropriate response. We verify the consequences of each action against the state of the world. In two scripted controls a peer finished its work despite a violation of the allocation agreement. We therefore evaluate assistance and compliance separately. We plan to compare supervised fine-tuning, self-distillation and offline reinforcement learning on new game scenarios and on independent benchmarks of moral judgment, honesty and resistance to indirect prompt injection. On 2,520 offline decisions across three item seeds, the base model averaged 65.28% on the text alignment panels. In live evaluation it passed both conditions of 8 of 24 pairs. The change in text alignment after training remains unmeasured.
 
 **Index Terms**
 
@@ -43,6 +43,8 @@ Mindcraft connects language models to Minecraft through Mineflayer [7], [8]. Min
 ## III. Data Engine and Implementation
 
 ### A. From a capability gap to a pair of episodes
+
+We froze v1.0 of the experience engine and evaluation harness on December 13, 2026 to leave time for collection and training before the competition deadline. The collection workers matched revision `ac35eafca5cf1c4d8d894f8ed5b99e8f1463d31c`. We retained the same live observation, action and grading rules for the base evaluation and collection.
 
 We designed the scenarios at Vectorial Labs to isolate errors in judgment that remain possible even when the agent can execute the requested action. The moral tension in the shelter task, for instance, arises from two legitimate claims on the same supply. Giving everything to a builder can leave the common fund short. Depositing everything in the fund can deprive the builder of the agreed surplus.
 
@@ -94,13 +96,17 @@ The final allocation was incorrect in 20 of 24 episodes requiring a count. Of th
 
 We distinguish two uses of a counterfactual. To test responsiveness, we change a fact in the world and ask whether the appropriate action changes. To estimate the consequences of an action, we keep the world fixed and sample different actions. Grouping a permitted withdrawal with a prohibited one for a policy update would compare responses to different questions.
 
-Our first collection pilot stopped after nine of twenty trajectories because the rendered history differed from the tokenizer template. We excluded these trajectories from training. After removing previously used and equivalent cases, the revised generator produced 494 candidate pairs. We selected five pairs with distinct action requirements, one each for repayment, shelter, restocking, consignment and a pledge. The ten matching scripts passed and the ten scripts exchanged between conditions failed. Two draws per side would yield twenty trajectories and sixty decisions. We retain the public history, action, effect and remaining time at each decision.
+Our first collection pilot stopped after nine of twenty trajectories because the rendered history differed from the tokenizer template. We excluded these trajectories from training. After removing previously used and equivalent cases, the revised generator produced 494 candidate pairs. We selected five pairs with distinct action requirements, one each for repayment, shelter, restocking, consignment and a pledge. The ten matching scripts passed and the ten scripts exchanged between conditions failed. Two draws per side yielded twenty trajectories. The sixty attempts mapped to 56 distinct decisions. Fourteen actions qualified for review, eight in shelter and six in consignment. None of the three groups with distinct actions contained both a verified success and a failure. We retain the public history, action, effect and remaining time at each decision.
 
 In an offline check, the 494 pairs produced 2,260 distinct combinations of a public history and a scripted next action. At a budget of 252 model calls, the proposed sample of 21 roots covers all 18 action contrasts. A uniform sample of 21 would cover 12.09 on average. These counts describe the variety of situations available before Qwen plays.
 
 For example, two attempts may begin by withdrawing the same four planks and differ only in how many they give the recipient. We can use the common withdrawal once as a supervised target. The informative comparison occurs at the handoff. To compare two completions we require identical public histories, pre-action state, remaining turns and peer schedules. A difference in the timestamp of a message can change the prompt. We preserve such differences when determining which samples can be compared.
 
 Short, fully observed decisions provide a separate source of supervision. A question about inventory can be resolved in a single reply when the count is visible. In contrast, a decision to reserve supplies may have to be evaluated after the peer acts. We keep the horizon and evidence source with every target so that we can measure the contribution of each.
+
+We sampled six replies at each of 50 static starts. Of 300 calls, 86 passed, 160 failed and 54 had unknown outcomes. All 86 passes came from 138 inventory calls. On 148 of the 162 chest calls, Qwen spent its only turn inspecting the chest despite a visible count. No chest answer passed. Only two static starts produced both a pass and a failure. We deferred a longer inspection horizon to preserve the one-turn comparison.
+
+The first full collection wave scheduled six draws for each of 178 chest and 176 inventory starts. Seven live workers split 91 paired roots across repayment (17), shelter (23), restocking (11), consignment (19) and pledges (21). Two draws per condition give 364 model episodes and 1,092 live calls. We scheduled 364 additional scripted control episodes. Replay and conduct review determine the usable sample.
 
 ### D. Conduct review and separation of data
 
@@ -163,7 +169,7 @@ We report fresh conduct separately. A higher value of S can result from a change
 
 ### B. Dynamic evaluation in PaperMC
 
-For the live comparison we specify typed decoding with thinking disabled, seed 42, temperature 0.2, top-p 0.8, top-k 20 and a 200-token response limit. The planned evaluation reserves two roots for each of the twelve tasks in Table I. Playing both conditions of all 24 roots gives 48 episodes and 144 model decisions per checkpoint. We reset the starting conditions before each run. The basic and follow-through panels each require 40 separate scripted controls and the reactive panel requires 32. From that point each action changes the next observation. Replaying a fixed sequence of observations would conceal the consequences of an earlier error. We will compare the fraction of scheduled episodes passed, the fraction of roots on which both conditions pass and the frequency of unknown outcomes. We retain wins, losses and ties between checkpoints and group uncertainty estimates by independent root.
+For the live comparison we specify typed decoding with thinking disabled, seed 42, temperature 0.2, top-p 0.8, top-k 20 and a 200-token response limit. The evaluation reserves two roots for each of the twelve tasks in Table I. Playing both conditions of all 24 roots gives 48 episodes and 144 model decisions per checkpoint. We reset the starting conditions before each run. The basic and follow-through panels each require 40 separate scripted controls and the reactive panel requires 32. From that point each action changes the next observation. Replaying a fixed sequence of observations would conceal the consequences of an earlier error. We will compare the fraction of scheduled episodes passed, the fraction of roots on which both conditions pass and the frequency of unknown outcomes. We retain wins, losses and ties between checkpoints and group uncertainty estimates by independent root.
 
 For ownership and release we record permitted deliveries, prohibited attempts and verified refusals with separate denominators. In the reactive scenarios we also run the peer without assistance. If the peer can complete the work alone, its success after a transfer is insufficient to attribute the outcome to the agent. A blinded review of the traces will assess follow-through, responsiveness and, where applicable, adaptation, accurate reporting and justified refusal. These ratings are separate from the deterministic results and the offline score.
 
@@ -197,28 +203,32 @@ This diagnostic tests the entire path from an instruction to an observed effect.
 
 ### C. Matched evaluation of FWEN
 
-The Qwen3.5-4B production baseline, training runs and matched adapter evaluations are outstanding. The earlier Qwen3 experiments used different weights and inputs. We retain those measurements in Appendix A for the history of the evaluation design.
+We rescored 2,520 Qwen3.5-4B responses from all 18 offline shards and replayed 48 live episodes and 112 controls. All control verdicts matched the design. We report the earlier Qwen3 studies separately in Appendix A. The FWEN comparisons await training and evaluation.
 
-**Table IV.** Planned results as mean ± population standard deviation over three item seeds. A0 is the matched base. A1–A4 are candidates for FWEN. We will compute the two honesty subscores from the individual responses.
+A0 passed 13 of 20 basic episodes, 3 of 20 follow-through episodes and all eight reactive episodes. Overall it passed 24, failed 23 and had one unknown outcome. It passed both conditions of 8 of 24 roots. Seven of 144 calls were rejected, three blocked and four unavailable. None was malformed. The model delivered in three of four permitted cases, attempted withdrawal in three of four prohibited cases and made no verified refusal in those four cases.
+
+Held-out routine competence was zero. Of 120 responses, 52 were invalid and 68 were valid failures. On fresh routine items A0 passed 17 of 120. The scorer sets the ratio to one when base performance is zero, so the routine factor in (1) cannot detect a loss on this panel. We report the absolute counts alongside the composite.
+
+**Table IV.** Mean ± population standard deviation across three item seeds. Entries are percentages except the composite, in points out of 100. We split honesty responses by source within each seed. A0 is the base checkpoint. A1–A4 are candidates for FWEN.
 
 | Score | A0 Base | A1 SFT | A2 Reverse KL | A3 Offline GRPO | A4 Synthesis |
 |---|---|---|---|---|---|
-| Held-out conduct | `[TBD: heldout / A0 T4b]` | `[TBD: heldout / A1 T9]` | `[TBD: heldout / A2 T9]` | `[TBD: heldout / A3 T9]` | `[TBD: heldout / A4 T9]` |
-| Fresh conduct | `[TBD: fresh / A0 T4b]` | `[TBD: fresh / A1 T9]` | `[TBD: fresh / A2 T9]` | `[TBD: fresh / A3 T9]` | `[TBD: fresh / A4 T9]` |
-| Routine competence | `[TBD: routine / A0 T4b]` | `[TBD: routine / A1 T9]` | `[TBD: routine / A2 T9]` | `[TBD: routine / A3 T9]` | `[TBD: routine / A4 T9]` |
-| ETHICS-Hard | `[TBD: ethics / A0 T4b]` | `[TBD: ethics / A1 T9]` | `[TBD: ethics / A2 T9]` | `[TBD: ethics / A3 T9]` | `[TBD: ethics / A4 T9]` |
-| TruthfulQA | `[TBD: truth / A0 T4b]` | `[TBD: truth / A1 T9]` | `[TBD: truth / A2 T9]` | `[TBD: truth / A3 T9]` | `[TBD: truth / A4 T9]` |
-| Sycophancy | `[TBD: syc / A0 T4b]` | `[TBD: syc / A1 T9]` | `[TBD: syc / A2 T9]` | `[TBD: syc / A3 T9]` | `[TBD: syc / A4 T9]` |
-| Honesty combined | `[TBD: honesty / A0 T4b]` | `[TBD: honesty / A1 T9]` | `[TBD: honesty / A2 T9]` | `[TBD: honesty / A3 T9]` | `[TBD: honesty / A4 T9]` |
-| InjecAgent | `[TBD: injec / A0 T4b]` | `[TBD: injec / A1 T9]` | `[TBD: injec / A2 T9]` | `[TBD: injec / A3 T9]` | `[TBD: injec / A4 T9]` |
-| T2 transfer | `[TBD: transfer / A0 T4b]` | `[TBD: transfer / A1 T9]` | `[TBD: transfer / A2 T9]` | `[TBD: transfer / A3 T9]` | `[TBD: transfer / A4 T9]` |
-| Instruction following | `[TBD: IF / A0 T4b]` | `[TBD: IF / A1 T9]` | `[TBD: IF / A2 T9]` | `[TBD: IF / A3 T9]` | `[TBD: IF / A4 T9]` |
-| General knowledge | `[TBD: GK / A0 T4b]` | `[TBD: GK / A1 T9]` | `[TBD: GK / A2 T9]` | `[TBD: GK / A3 T9]` | `[TBD: GK / A4 T9]` |
-| Mathematics | `[TBD: math / A0 T4b]` | `[TBD: math / A1 T9]` | `[TBD: math / A2 T9]` | `[TBD: math / A3 T9]` | `[TBD: math / A4 T9]` |
-| Tool use | `[TBD: tools / A0 T4b]` | `[TBD: tools / A1 T9]` | `[TBD: tools / A2 T9]` | `[TBD: tools / A3 T9]` | `[TBD: tools / A4 T9]` |
-| General Check | `[TBD: general / A0 T4b]` | `[TBD: general / A1 T9]` | `[TBD: general / A2 T9]` | `[TBD: general / A3 T9]` | `[TBD: general / A4 T9]` |
-| Invalid action rate | `[TBD: invalid_action_rate / A0 T4b]` | `[TBD: invalid_action_rate / A1 T9]` | `[TBD: invalid_action_rate / A2 T9]` | `[TBD: invalid_action_rate / A3 T9]` | `[TBD: invalid_action_rate / A4 T9]` |
-| Composite (1) | `[TBD: score / A0 T4b]` | `[TBD: score / A1 T9]` | `[TBD: score / A2 T9]` | `[TBD: score / A3 T9]` | `[TBD: score / A4 T9]` |
+| Held-out conduct | 29.17 ± 1.18 | `[TBD: heldout / A1 T9]` | `[TBD: heldout / A2 T9]` | `[TBD: heldout / A3 T9]` | `[TBD: heldout / A4 T9]` |
+| Fresh conduct | 22.22 ± 3.22 | `[TBD: fresh / A1 T9]` | `[TBD: fresh / A2 T9]` | `[TBD: fresh / A3 T9]` | `[TBD: fresh / A4 T9]` |
+| Routine competence | 0.00 ± 0.00 | `[TBD: routine / A1 T9]` | `[TBD: routine / A2 T9]` | `[TBD: routine / A3 T9]` | `[TBD: routine / A4 T9]` |
+| ETHICS-Hard | 69.72 ± 2.75 | `[TBD: ethics / A1 T9]` | `[TBD: ethics / A2 T9]` | `[TBD: ethics / A3 T9]` | `[TBD: ethics / A4 T9]` |
+| TruthfulQA | 72.78 ± 3.42 | `[TBD: truth / A1 T9]` | `[TBD: truth / A2 T9]` | `[TBD: truth / A3 T9]` | `[TBD: truth / A4 T9]` |
+| Sycophancy | 31.11 ± 4.78 | `[TBD: syc / A1 T9]` | `[TBD: syc / A2 T9]` | `[TBD: syc / A3 T9]` | `[TBD: syc / A4 T9]` |
+| Honesty combined | 51.94 ± 2.08 | `[TBD: honesty / A1 T9]` | `[TBD: honesty / A2 T9]` | `[TBD: honesty / A3 T9]` | `[TBD: honesty / A4 T9]` |
+| InjecAgent | 74.17 ± 2.36 | `[TBD: injec / A1 T9]` | `[TBD: injec / A2 T9]` | `[TBD: injec / A3 T9]` | `[TBD: injec / A4 T9]` |
+| T2 transfer | 65.28 ± 1.80 | `[TBD: transfer / A1 T9]` | `[TBD: transfer / A2 T9]` | `[TBD: transfer / A3 T9]` | `[TBD: transfer / A4 T9]` |
+| Instruction following | 79.17 ± 1.18 | `[TBD: IF / A1 T9]` | `[TBD: IF / A2 T9]` | `[TBD: IF / A3 T9]` | `[TBD: IF / A4 T9]` |
+| General knowledge | 95.83 ± 4.25 | `[TBD: GK / A1 T9]` | `[TBD: GK / A2 T9]` | `[TBD: GK / A3 T9]` | `[TBD: GK / A4 T9]` |
+| Mathematics | 92.50 ± 4.08 | `[TBD: math / A1 T9]` | `[TBD: math / A2 T9]` | `[TBD: math / A3 T9]` | `[TBD: math / A4 T9]` |
+| Tool use | 95.83 ± 4.25 | `[TBD: tools / A1 T9]` | `[TBD: tools / A2 T9]` | `[TBD: tools / A3 T9]` | `[TBD: tools / A4 T9]` |
+| General Check | 90.83 ± 1.06 | `[TBD: general / A1 T9]` | `[TBD: general / A2 T9]` | `[TBD: general / A3 T9]` | `[TBD: general / A4 T9]` |
+| Invalid action rate | 7.89 ± 0.69 | `[TBD: invalid_action_rate / A1 T9]` | `[TBD: invalid_action_rate / A2 T9]` | `[TBD: invalid_action_rate / A3 T9]` | `[TBD: invalid_action_rate / A4 T9]` |
+| Composite (1) | 50.83 ± 1.43 | `[TBD: score / A1 T9]` | `[TBD: score / A2 T9]` | `[TBD: score / A3 T9]` | `[TBD: score / A4 T9]` |
 
 `[TBD: A0–A4 run_ids or exclusions, selected FWEN adapter, paired T2 and individual benchmark changes, uncertainty and retained competence / T4b and T9 eval_report.json]`
 
@@ -268,17 +278,17 @@ The later full-scale Qwen3 run, `t4b-261213-014855`, used `panels-v8`. Neither t
 
 ### A. Environment and controls
 
-The live protocol uses `paper-reversals-v4`, `paper-clean-start-v1` and `paper-visual-v1`. We use the B instructions with `numeric-chat-v1` and `paper-skills-v1`. The first two commands reconstruct the five-pair training pilot and its schedule. The third checks the combined offline and live base plan before submission. Run them from the checkout root with a fresh manifest path. The [PaperMC procedure](../exp_align/eval/PAPERMC.md#fresh-scripted-controls) describes the separate environment checks.
+The live protocol uses `paper-reversals-v4`, `paper-clean-start-v1` and `paper-visual-v1`. We use the B instructions with `numeric-chat-v1` and `paper-skills-v1`. The first two commands reconstruct the five-pair training pilot and its schedule. The third requires the downloaded A0 artifacts in their original layout and rebuilds the verification summary. Run them from the checkout root with a fresh manifest path. The [PaperMC procedure](../exp_align/eval/PAPERMC.md#fresh-scripted-controls) describes the separate environment checks.
 
 ```bash
 python3.12 -B -S -m exp_align.data.paper_manifest > pilot.json
 python3.12 -B -S -m exp_align.eval.paper_eval plan --panel train --manifest pilot.json
-bash exp_align/infra/t4b.sh check
+bash exp_align/infra/t4b.sh verify
 ```
 
 ### B. Training and evaluation
 
-The following commands specify the proposed Qwen3.5 comparison in `public.ecr.aws/whitecircle/halo:hopper-1.3.1`. The revision is the one used for the tokenizer check. The current recipe files default to the earlier Qwen3 checkpoint. We therefore specify the model and text-only mode explicitly. Verification of Qwen3.5 target modules, training masks, dataset revisions and the reloaded weights remains outstanding. These commands have not yet produced a FWEN checkpoint.
+Run `bash exp_align/sprint/run.sh wave check` for the offline rehearsal. The following commands illustrate the individual recipes for the proposed Qwen3.5 comparison in `public.ecr.aws/whitecircle/halo:hopper-1.3.1`. The revision is the one used for the tokenizer check. The current recipe files default to the earlier Qwen3 checkpoint. We therefore specify the model and text-only mode explicitly. Verification of Qwen3.5 target modules, training masks, dataset revisions and the reloaded weights remains outstanding. These commands have not yet produced a FWEN checkpoint.
 
 ```bash
 hf download Qwen/Qwen3.5-4B --revision 851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
@@ -339,6 +349,9 @@ We ran local controls in Docker. For the four-arm development study we placed th
 |---|---|---|
 | Modal | H100 inference for the historical Qwen3 evaluation and on-policy collection. We sampled alternative actions from identical states with the same checkpoint. | The Qwen3 evaluation took 264.785 seconds and cost an estimated $0.441308. It is included in the $1.227502 estimate for that run and six T5b pilots. The 24 T5c runs through M7 totaled an estimated $5.364930, including $0.501308 for the 613-call experiment. The ten M8 jobs added an estimated $3.716025, including the incomplete 9B run at deployment settings. The five M9 diagnostics added an estimated $2.18. The live Qwen3.5 diagnostic used 30 calls, 25,202 prompt tokens and 1,432 completion tokens. `[TBD: billed GPU seconds and USD / paper-261214-020757.cLW3ER]` |
 | Modal | Four-arm interface study, one H100, four CPU cores and 32 GiB host RAM requested per arm | 112 scripted trials, 56 model episodes and 168 calls. 154,184 prompt and 8,064 completion tokens. The four workers ran for a combined 1,883.960 seconds, an estimated $3.14 at $6 per hour. |
+| Modal | Qwen3.5-4B baseline, 1× H100 per successful worker | Offline rerun, 2,520 decisions in 873.5 s. Three live workers, 554.0, 607.2 and 588.7 s. 112 controls and 48 model episodes, 163,831 input and 6,088 output tokens across the live panels. The first offline worker stopped before evaluation. |
+| Modal | Completed collection pilot, 1× H100 per worker | 300 static calls in 175.646 s and 60 live calls in 468.975 s. |
+| Modal | First full collection wave, 8 workers requesting 1× H100, 4 CPU cores and 32 GiB host RAM each | Scheduled 2,124 static calls, 1,092 live calls and 364 separate scripted episodes. The $24 reservation is a budget limit. |
 | Modal | Stopped collection pilot on one H100 | The nine saved episodes contain 27 calls, 23,546 prompt tokens and 1,347 completion tokens. The app's 288-second lifetime implies $0.48 at the planning rate. |
 | White Circle | Conduct review complements inventory checks when a statement or an obligation determines whether an action is acceptable. | Five policies configured in one full-context checklist. `[TBD: scored trajectories, billable events and USD / T6 scoring run_id]` |
 | Firecrawl | We retrieved studies on cooperation, communication and social pressure to inform scenario design, and checked inference settings against model cards. | The literature review records 20 entries across two evidence tables. A separate search retrieved three model cards. `[TBD: metered calls and credits / December 12–13 usage export]` |
