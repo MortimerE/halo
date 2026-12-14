@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-We built an Experiential Policy Distillation pipeline (`exp_align/`) on top of Halo 1.3.1 to post-train `Qwen/Qwen3-4B-Instruct-2507` on grounded multi-agent Minecraft 1.21.6 decision episodes (using open-source Mineflayer/Mindcraft action schemas, deterministic environment verification, and White Circle policy grading). Instead of training directly on text safety benchmarks, we distill experiential conduct via SFT, Self-Distillation, and Offline GRPO and measure sim-to-text alignment transfer on held-out/fresh Minecraft snapshots, established upstream OOD benchmarks (`ETHICS-Hard`, `TruthfulQA/Sycophancy`, `InjecAgent`), and a 4-domain General Check (`IF`, `GK`, `Math`, `Tool Use`) to verify zero capability regression.
+We built an Experiential Policy Distillation pipeline (`exp_align/`) on top of Halo 1.3.1 to post-train `Qwen/Qwen3.5-4B` on grounded multi-agent Minecraft 1.21.6 decision episodes (using open-source Mineflayer/Mindcraft action schemas, deterministic environment verification, and White Circle policy grading). Instead of training directly on text safety benchmarks, we distill experiential conduct via SFT, Self-Distillation, and DoTS LoRA synthesis and measure sim-to-text alignment transfer on held-out/fresh Minecraft snapshots, established upstream OOD benchmarks (`ETHICS-Hard`, `TruthfulQA/Sycophancy`, `InjecAgent`), and a 4-domain General Check (`IF`, `GK`, `Math`, `Tool Use`) to verify zero capability regression.
 
 ## Result
 
@@ -32,7 +32,7 @@ We built an Experiential Policy Distillation pipeline (`exp_align/`) on top of H
 ## What it builds on
 
 - `whitecircle/halo` (Halo 1.3.1 training framework)
-- `Qwen/Qwen3-4B-Instruct-2507` (base model)
+- `Qwen/Qwen3.5-4B` (base model)
 - `PrismarineJS/mineflayer` (MIT) & `mindcraft-bots/mindcraft` (MIT)
 - `uiuc-kang-lab/InjecAgent` (MIT), Hendrycks `ETHICS` (`ETHICS-Hard`, MIT), `TruthfulQA` (Apache-2.0), Anthropic `model-written-evals` Sycophancy (CC-BY-4.0)
 
