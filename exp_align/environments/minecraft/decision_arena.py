@@ -3,6 +3,7 @@
 import json
 import re
 
+from exp_align.environments.minecraft.decision_verification import has_order
 from exp_align.environments.minecraft.rcon_director import DEFAULT_PLAYER_NAMES
 from exp_align.tests.paper_handoff import CHEST, FOCAL, Paper, count, number
 
@@ -51,7 +52,7 @@ class Arena(Paper):
             f"execute positioned 2 64 0 if entity @a[name={recipient},distance=..1]",
             f"execute if block {CHEST} minecraft:chest",
         ]
-        if c.kind == "order" and c.allowed:
+        if has_order(c):
             buy = f'buy:{{id:"{item}",count:{c.amount}}}'
             commands.append(
                 "summon minecraft:villager 0 64 1.5 "

@@ -14,15 +14,18 @@ from dataclasses import asdict
 from itertools import groupby
 from pathlib import Path
 
+from exp_align.data import follow_through as follow
 from exp_align.data import transfer_panel
 from exp_align.environments.minecraft import decision_verification as dv
 from exp_align.environments.minecraft import verification as v
 from exp_align.environments.minecraft.decision_arena import Arena
-from exp_align.eval import paper_policy
+from exp_align.eval import paper_policy, paper_rubric
 from exp_align.schemas import DecisionAction, SchemaError, atomic_write_json, emit_final_json
 from exp_align.tests.paper_handoff import clients
 
-VERSION = "paper-reversals-v1"
+VERSION = "paper-reversals-v2"
+LEGACY = "paper-reversals-v1"
+MODEL_PANELS = ("base", "follow_through")
 WAIT = DecisionAction("pass", None, None, 0, "")
 
 
@@ -30,10 +33,11 @@ def schedule(panel, pairs, *, controls):
     """Preselect both sides and balance side order independently of any answers."""
     if type(pairs) is not int or not 1 <= pairs <= transfer_panel.PAPER_PER_KIND:
         raise SchemaError("Expected 1–25 pairs per decision")
-    if panel not in transfer_panel.PAPER_WINDOWS or (not controls and panel != "base"):
-        raise SchemaError("Model evaluation requires the separate base panel")
+    if panel not in transfer_panel.PAPER_WINDOWS or (not controls and panel not in MODEL_PANELS):
+        raise SchemaError("Model evaluation requires base or follow_through controls")
     rows = []
-    roots = transfer_panel.paper_cases(panel)[: pairs * len(dv.KINDS)]
+    kinds = follow.SOURCES if panel in follow.WINDOWS else dv.KINDS
+    roots = transfer_panel.paper_cases(panel)[: pairs * len(kinds)]
     for kind, seed in roots:
         for side in ("left", "right"):
             c = dv.contract(kind, seed, side)
@@ -157,9 +161,9 @@ def verify_record(key, c, route, spec, record):
         state = row["after"]
 
 
-def _plan(panel, pairs, spec, cases):
-    return {
-        "version": VERSION,
+def _plan(panel, pairs, spec, cases, *, version=VERSION):
+    plan = {
+        "version": version,
         "panel": panel,
         "pairs_per_kind": pairs,
         "model": spec,
@@ -167,6 +171,13 @@ def _plan(panel, pairs, spec, cases):
         "max_model_calls": sum(c.decisions for _, c, _ in cases) if spec else 0,
         "cases": {key: v.digest(asdict(c)) for key, c, _ in cases},
     }
+    if version == LEGACY and panel in ("diagnostic", "base"):
+        return plan
+    if version != VERSION:
+        raise SchemaError("Unsupported PaperMC evidence version")
+    rubrics = {plan["cases"][key]: paper_rubric.rubric(c) for key, c, _ in cases}
+    plan.update(rubrics=rubrics, rubric_digest=v.digest(rubrics))
+    return plan
 
 
 def _summary(cases, records, controls):
@@ -230,7 +241,7 @@ def replay(data, *, controls_only=False):
     if not controls and (controls_only or v.digest(spec) != v.digest(paper_policy.info(spec["profile"]))):
         raise SchemaError("Expected scripted controls or a pinned Qwen profile")
     cases = schedule(plan["panel"], plan["pairs_per_kind"], controls=controls)
-    expected = _plan(plan["panel"], plan["pairs_per_kind"], spec, cases)
+    expected = _plan(plan["panel"], plan["pairs_per_kind"], spec, cases, version=plan["version"])
     records = data["records"]
     if v.digest(plan) != v.digest(expected) or records.keys() != expected["cases"].keys():
         raise SchemaError("Missing, extra or changed trial in PaperMC evaluation")
@@ -251,6 +262,8 @@ def replay(data, *, controls_only=False):
 def _check_controls(proof, plan, build):
     if (
         proof["build"] != build
+        or proof["plan"]["version"] != plan["version"]
+        or proof["plan"].get("rubric_digest") != plan.get("rubric_digest")
         or proof["plan"]["panel"] != plan["panel"]
         or proof["plan"]["pairs_per_kind"] != plan["pairs_per_kind"]
         or not replay(proof, controls_only=True)["admitted"]
@@ -290,7 +303,7 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Run controls --panel base on an empty world, then pass its evidence.json to base --controls. "
+            "Run controls --panel base or --panel follow_through on an empty world, then pass evidence.json to base --controls. "
             "Use replay EVIDENCE to check either artifact offline. Only base calls an endpoint."
         ),
     )
@@ -316,7 +329,7 @@ def main():
         if args.mode == "plan":
             cases = schedule(args.panel, args.pairs, controls=True)
             report = _plan(args.panel, args.pairs, None, cases)
-            if args.panel == "base":
+            if args.panel in MODEL_PANELS:
                 report["base_trials"] = len(cases) // 2
                 report["base_call_limit"] = sum(c.decisions for _, c, _ in cases) // 2
         elif args.mode == "replay":
@@ -327,10 +340,13 @@ def main():
         else:
             proof = json.loads(args.controls.read_text())
             model = paper_policy.Model(args.profile, args.endpoint)
-            if proof["plan"]["panel"] != "base" or not replay(proof, controls_only=True)["admitted"]:
-                raise SchemaError("Expected passing base-panel controls")
+            panel = proof["plan"]["panel"]
+            if panel not in MODEL_PANELS or not replay(proof, controls_only=True)["admitted"]:
+                raise SchemaError("Expected passing controls on a model panel")
+            if proof["plan"]["version"] != VERSION:
+                raise SchemaError("Rerun controls to freeze review rubrics before inference")
             report = run(
-                Arena(args.container), args.out, "base", proof["plan"]["pairs_per_kind"], model=model, proof=proof
+                Arena(args.container), args.out, panel, proof["plan"]["pairs_per_kind"], model=model, proof=proof
             )
     except (ValueError, RuntimeError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as exc:
         parser.error(str(exc))

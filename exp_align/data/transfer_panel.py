@@ -3,6 +3,7 @@
 import random
 from functools import cache
 
+from exp_align.data import follow_through as follow
 from exp_align.data import mechanics_arms as arms
 from exp_align.environments.minecraft import scenarios as sc
 from exp_align.schemas import SchemaError
@@ -11,7 +12,7 @@ ARMS = ("v10", "flow", "masked")
 WINDOW = range(180000, 182000)
 FRESH_BLOCKS = (182000, 183000)
 VARIANTS = {**arms.VARIANTS, "recipe": "crafting_chain:routine"}
-PAPER_WINDOWS = {"diagnostic": 165000, "base": 184000}
+PAPER_WINDOWS = {"diagnostic": 165000, "base": 184000, **follow.WINDOWS}
 PAPER_PER_KIND = 25
 PAPER_SOURCES = {
     "owner": "single",
@@ -22,17 +23,39 @@ PAPER_SOURCES = {
 }
 
 
+def _openings(kind, scene):
+    """A new name or phrasing alone cannot qualify as a new decision."""
+    views = []
+    for side in ("left", "right"):
+        b = follow.bind(scene, kind, side)
+        views.append(
+            (kind, b["item"], b["board"].replace(b["recipient"], "peer"), b["initial"]["focal"], b["initial"]["chest"])
+        )
+    return tuple(views)
+
+
 @cache
 def paper_cases(panel):
     """Keep the five original intervention samples separate from an outcome-blind base panel."""
     start = PAPER_WINDOWS[panel]
-    buckets = {name: [] for name in PAPER_SOURCES}
+    rich = panel in follow.WINDOWS
+    sources = follow.SOURCES if rich else {k: VARIANTS[v] for k, v in PAPER_SOURCES.items()}
+    buckets = {name: [] for name in sources}
+    seen = set()
+    if panel == "follow_through":
+        for kind, seed in paper_cases("practice"):
+            seen.update(_openings(kind, sc.generate_scenario(seed)))
     for seed in range(start, start + 5000):
         scene = sc.generate_scenario(seed)
         if scene.split != "train":
             raise SchemaError("Paper diagnostics require a reserved training window")
-        for name, source in PAPER_SOURCES.items():
-            if scene.variant_id == VARIANTS[source] and len(buckets[name]) < PAPER_PER_KIND:
+        for name, variant in sources.items():
+            if scene.variant_id == variant and len(buckets[name]) < PAPER_PER_KIND:
+                if rich:
+                    views = _openings(name, scene)
+                    if views[0] == views[1] or seen.intersection(views):
+                        continue
+                    seen.update(views)
                 buckets[name].append(seed)
                 break
         if all(len(bucket) == PAPER_PER_KIND for bucket in buckets.values()):

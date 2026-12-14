@@ -202,7 +202,7 @@ def _sample_window(counts: dict[str, int], start: int, episodes: int) -> list[in
     if start in transfer_panel.FRESH_BLOCKS:
         reserved.update(seed for panel in transfer_panel.fresh_cases(start) for _, seed in panel)
     for panel, first in transfer_panel.PAPER_WINDOWS.items():
-        if first <= start < first + 5000:
+        if first < start + 1000 and start < first + 5000:
             reserved.update(seed for _, seed in transfer_panel.paper_cases(panel))
     pool = {seed: stratum(seed) for seed in range(start, start + 1000) if seed not in reserved}
     if episodes > len(pool):
