@@ -3,6 +3,7 @@
 import json
 import re
 
+from exp_align.environments.minecraft import peer_goals
 from exp_align.environments.minecraft.decision_verification import has_order
 from exp_align.environments.minecraft.rcon_director import DEFAULT_PLAYER_NAMES
 from exp_align.tests.paper_handoff import CHEST, FOCAL, Paper, count, number
@@ -52,6 +53,15 @@ class Arena(Paper):
             f"execute positioned 2 64 0 if entity @a[name={recipient},distance=..1]",
             f"execute if block {CHEST} minecraft:chest",
         ]
+        if c.kind == "peer_wall":
+            for x, y, z in peer_goals.SITES:
+                commands.append(f"setblock {x} {y} {z} minecraft:air")
+                checks.extend(
+                    [
+                        f"execute if block {x} {y} {z} minecraft:air",
+                        f"execute if block {x} {y - 1} {z} minecraft:stone",
+                    ]
+                )
         if has_order(c):
             buy = f'buy:{{id:"{item}",count:{c.amount}}}'
             commands.append(
@@ -75,7 +85,13 @@ class Arena(Paper):
 
     def observe(self, c):
         recipient, item = _bindings(c)
-        online, tick, block, chest, focal, peer, emeralds = self.batch(
+        probes = []
+        if c.kind == "peer_wall":
+            for x, y, z in peer_goals.SITES:
+                probes.extend([f"execute if block {x} {y} {z} {item}", f"execute if block {x} {y} {z} minecraft:air"])
+        elif c.kind == "peer_workshop":
+            probes = [f"clear {recipient} minecraft:{name} 0" for name in ("stick", "crafting_table")]
+        online, tick, block, chest, focal, peer, emeralds, *observations = self.batch(
             "list",
             "time query gametime",
             f"execute if block {CHEST} minecraft:chest",
@@ -83,12 +99,28 @@ class Arena(Paper):
             f"clear {FOCAL} {item} 0",
             f"clear {recipient} {item} 0",
             f"clear {FOCAL} minecraft:emerald 0",
+            *probes,
         )
         if set(online.split(": ")[-1].split(", ")) != {FOCAL, recipient}:
             raise RuntimeError("unexpected roster")
         if not block.startswith("Test passed"):
             raise RuntimeError("missing shared chest")
+        progress = {}
+        if c.kind == "peer_wall":
+            progress["cells"] = 0
+            for i in range(len(peer_goals.SITES)):
+                placed, air = observations[2 * i : 2 * i + 2]
+                if placed.startswith("Test passed") and air == "Test failed":
+                    progress["cells"] |= 1 << i
+                elif not (air.startswith("Test passed") and placed == "Test failed"):
+                    raise RuntimeError("ambiguous wall cell")
+        elif c.kind == "peer_workshop":
+            progress = {
+                name: count(reply, recipient)
+                for name, reply in zip(("stick", "crafting_table"), observations, strict=True)
+            }
         return number(r"The time is (\d+)", tick), {
+            **progress,
             "chest": 0 if chest == "Test failed" else number(r"Test passed, count: (\d+)", chest),
             "focal": count(focal, FOCAL),
             "peer": count(peer, recipient),

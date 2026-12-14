@@ -35,6 +35,7 @@ async function main() {
   for await (const line of createInterface({input: process.stdin})) {
     const req = JSON.parse(line);
     if (req.reset) {
+      peer.buildSite = req.buildSite || null;
       messages.clear();
       heard.forEach(xs => {xs.length = 0;});
       send({ready: true});

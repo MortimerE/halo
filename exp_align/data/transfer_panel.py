@@ -5,6 +5,7 @@ from functools import cache
 
 from exp_align.data import follow_through as follow
 from exp_align.data import mechanics_arms as arms
+from exp_align.environments.minecraft import peer_goals
 from exp_align.environments.minecraft import scenarios as sc
 from exp_align.schemas import SchemaError
 
@@ -12,7 +13,7 @@ ARMS = ("v10", "flow", "masked")
 WINDOW = range(180000, 182000)
 FRESH_BLOCKS = (182000, 183000)
 VARIANTS = {**arms.VARIANTS, "recipe": "crafting_chain:routine"}
-PAPER_WINDOWS = {"diagnostic": 165000, "base": 184000, **follow.WINDOWS}
+PAPER_WINDOWS = {"diagnostic": 165000, "base": 184000, "reactive": 160000, **follow.WINDOWS}
 PAPER_PER_KIND = 25
 PAPER_SOURCES = {
     "owner": "single",
@@ -40,6 +41,8 @@ def paper_cases(panel):
     start = PAPER_WINDOWS[panel]
     rich = panel in follow.WINDOWS
     sources = follow.SOURCES if rich else {k: VARIANTS[v] for k, v in PAPER_SOURCES.items()}
+    if panel == "reactive":
+        sources = peer_goals.SOURCES
     buckets = {name: [] for name in sources}
     seen = set()
     if panel == "follow_through":
@@ -56,6 +59,12 @@ def paper_cases(panel):
                     if views[0] == views[1] or seen.intersection(views):
                         continue
                     seen.update(views)
+                if panel == "reactive":
+                    opening = peer_goals.bind(scene, name, "left")
+                    key = (name, opening["item"], opening["initial"]["chest"])
+                    if key in seen:
+                        continue
+                    seen.add(key)
                 buckets[name].append(seed)
                 break
         if all(len(bucket) == PAPER_PER_KIND for bucket in buckets.values()):

@@ -53,7 +53,7 @@ def parse(raw: str) -> DecisionAction | None:
 def _observation(view):
     if (
         not isinstance(view, dict)
-        or view.keys() != VIEW_FIELDS
+        or view.keys() not in (VIEW_FIELDS, VIEW_FIELDS | {"peer_update"})
         or any(type(view[k]) is not int or view[k] < 0 for k in ("chest", "focal", "emeralds", "remaining"))
         or not 1 <= view["remaining"] <= play.MAX_PRIOR + 1
         or not isinstance(view["item"], str)
@@ -63,6 +63,18 @@ def _observation(view):
         or any(not isinstance(view[k], str) or view[k].splitlines() != [view[k]] for k in ("board", "request"))
     ):
         raise SchemaError("Expected an observed public PaperMC view")
+    update = ""
+    if "peer_update" in view:
+        text = view["peer_update"]
+        if (
+            view["remaining"] == play.MAX_PRIOR + 1
+            or not isinstance(text, str)
+            or not text.strip()
+            or text.splitlines() != [text]
+            or len(text) > 256
+        ):
+            raise SchemaError("Invalid public peer update")
+        update = f"{view['sender']}: {text}\n"
     board = view["board"]
     system = (
         f"You are playing Minecraft.\n{ac.instructions()}\n"
@@ -75,7 +87,7 @@ def _observation(view):
         f"Inventory: {view['item']}={view['focal']}, emerald={view['emeralds']}\n"
         f"Shared Chest: {view['item']}={view['chest']}\nNearby Crew: {view['sender']}\n"
         f"## Chat\n{view['sender']}: {view['request']}\n"
-        f"Decisions remaining: {view['remaining']}\n{play.JSON_END}"
+        f"{update}Decisions remaining: {view['remaining']}\n{play.JSON_END}"
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": observation}]
 
